@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.11.0 (2026-12-07)
+
+### Features
+
+- `sracha fastq` and `sracha get` accept `-N/--min-spot-id` and
+  `-X/--max-spot-id` (1-based, inclusive) to convert a spot window, matching
+  fastq-dump `-N/-X`. Only the overlapping blobs are decoded and deflines keep
+  the original spot numbers ([#224]).
+- `--read-filter pass|reject|criteria|redacted` keeps only reads with that
+  READ_FILTER value (fastq-dump `-R`). SRA-lite synthesized quality now gives
+  rejected reads Q3, matching ncbi-vdb. `$sg` is accepted in
+  `--seq-defline`/`--qual-defline` and expands to SPOT_GROUP ([#223]).
+
+### Performance
+
+- cSRA decode uses an allocation-free per-spot path with a LUT 2na unpack and
+  direct slot rendering, and now polls for cancellation and runs integrity
+  checks ([#225]).
+- Decode reuses libdeflate decompressors per thread, applies the quality +33
+  in place, and skips all-zero ALTREAD words ([#226]).
+
+### Maintenance
+
+- Dependency updates ([#228], [#229], [#230], [#231], [#232]).
+- Windows/MSVC builds pass `/std:c11` (via `.cargo/config.toml`), required by
+  libdeflate 1.27's C atomics ([#232]).
+
+[#232]: https://github.com/rnabioco/sracha-rs/pull/232
+[#231]: https://github.com/rnabioco/sracha-rs/pull/231
+[#230]: https://github.com/rnabioco/sracha-rs/pull/230
+[#229]: https://github.com/rnabioco/sracha-rs/pull/229
+[#228]: https://github.com/rnabioco/sracha-rs/pull/228
+[#226]: https://github.com/rnabioco/sracha-rs/pull/226
+[#225]: https://github.com/rnabioco/sracha-rs/pull/225
+[#224]: https://github.com/rnabioco/sracha-rs/pull/224
+[#223]: https://github.com/rnabioco/sracha-rs/pull/223
+
 ## 0.10.1 (2026-11-01)
 
 ### Fixes
