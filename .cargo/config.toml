@@ -1,0 +1,6 @@
+# libdeflate >= 1.27 uses C11 atomics, which MSVC only exposes under /std:c11.
+# The cc crate reads target-specific CFLAGS_<target> variables, so this does
+# not affect non-MSVC builds.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
+CFLAGS_aarch64_pc_windows_msvc = "/std:c11"
