@@ -19,9 +19,12 @@ sracha accepts three types of accessions:
 |------|----------|---------|-------------|
 | Run | SRR, ERR, DRR | `SRR2584863` | Single sequencing run (directly downloadable) |
 | Study | SRP, ERP, DRP | `SRP123456` | Study containing multiple runs |
+| Experiment | SRX, ERX, DRX | `SRX1317390` | Experiment's runs |
+| Sample | SRS, ERS, DRS | `SRS1108291` | All runs of a sample |
 | BioProject | PRJNA, PRJEB, PRJDB | `PRJNA675068` | BioProject containing multiple runs |
+| BioSample | SAMN, SAMEA, SAMEG, SAMD | `SAMN04096083` | All runs of a BioSample |
 
-Study and BioProject accessions are automatically resolved to their
+Study, experiment, sample, BioProject and BioSample accessions are automatically resolved to their
 constituent run accessions via the NCBI EUtils API.
 
 ## Accession lists
@@ -234,7 +237,7 @@ sracha info [OPTIONS] [ACCESSION_OR_PATH]...
 | `--format <FMT>` | `table` | Output format: `table` (human-readable), `tsv`, `csv`, or `json` (every field) |
 
 For accessions, displays file sizes, available formats, download mirrors,
-and quality information. Study and BioProject accessions are resolved to
+and quality information. Study, experiment, sample, BioProject and BioSample accessions are resolved to
 runs first.
 
 For local file paths, opens the KAR archive directly (no network) and

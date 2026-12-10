@@ -33,6 +33,12 @@ pub enum ProjectKind {
     Study,
     /// PRJNA/PRJEB/PRJDB BioProject accessions.
     BioProject,
+    /// SRX/ERX/DRX experiment accessions.
+    Experiment,
+    /// SRS/ERS/DRS sample accessions.
+    Sample,
+    /// SAMN/SAMEA/SAMEG/SAMD BioSample accessions.
+    BioSample,
 }
 
 /// Any accession that can be given as CLI input.
@@ -40,7 +46,7 @@ pub enum ProjectKind {
 pub enum InputAccession {
     /// A run accession (SRR/ERR/DRR) — directly downloadable.
     Run(Accession),
-    /// A study or BioProject accession — must be resolved to runs first.
+    /// A study, experiment, sample, or BioProject/BioSample accession — must be resolved to runs first.
     Project(ProjectAccession),
 }
 
@@ -117,7 +123,8 @@ pub fn parse(input: &str) -> Result<Accession> {
 }
 
 /// Parse any accession type: run (SRR/ERR/DRR), study (SRP/ERP/DRP),
-/// or BioProject (PRJNA/PRJEB/PRJDB).
+/// experiment (SRX/ERX/DRX), sample (SRS/ERS/DRS), BioProject
+/// (PRJNA/PRJEB/PRJDB), or BioSample (SAMN/SAMEA/SAMEG/SAMD).
 pub fn parse_input(input: &str) -> Result<InputAccession> {
     let trimmed = input.trim();
     let upper = trimmed.to_uppercase();
@@ -138,11 +145,33 @@ pub fn parse_input(input: &str) -> Result<InputAccession> {
         }
     }
 
-    // Study: SRP/ERP/DRP + 6-9 digits
-    if trimmed.len() >= 9 {
+    // BioSample: SAMN (NCBI), SAMEA/SAMEG (EBI), SAMD (DDBJ) + digits.
+    for prefix in &["SAMN", "SAMEA", "SAMEG", "SAMD"] {
+        if let Some(number) = upper.strip_prefix(prefix) {
+            if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+                return Err(Error::InvalidAccession(format!(
+                    "'{trimmed}' contains non-digit characters after {prefix} prefix"
+                )));
+            }
+            return Ok(InputAccession::Project(ProjectAccession {
+                kind: ProjectKind::BioSample,
+                raw: format!("{prefix}{number}"),
+            }));
+        }
+    }
+
+    // Study (SRP/ERP/DRP), experiment (SRX/ERX/DRX), sample (SRS/ERS/DRS):
+    // 3-char prefix + 6-9 digits.
+    if upper.is_ascii() && upper.len() >= 3 {
         let prefix_str = &upper[..3];
-        if matches!(prefix_str, "SRP" | "ERP" | "DRP") {
-            let number = &trimmed[3..];
+        let kind = match prefix_str {
+            "SRP" | "ERP" | "DRP" => Some(ProjectKind::Study),
+            "SRX" | "ERX" | "DRX" => Some(ProjectKind::Experiment),
+            "SRS" | "ERS" | "DRS" => Some(ProjectKind::Sample),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let number = &upper[3..];
             if number.len() < 6 || number.len() > 9 {
                 return Err(Error::InvalidAccession(format!(
                     "'{trimmed}' has {}-digit number (expected 6-9)",
@@ -155,7 +184,7 @@ pub fn parse_input(input: &str) -> Result<InputAccession> {
                 )));
             }
             return Ok(InputAccession::Project(ProjectAccession {
-                kind: ProjectKind::Study,
+                kind,
                 raw: format!("{prefix_str}{number}"),
             }));
         }
@@ -214,6 +243,28 @@ mod tests {
     // -----------------------------------------------------------------------
     // parse_input tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_input_experiment_sample_biosample() {
+        for (input, kind) in [
+            ("SRX123456", ProjectKind::Experiment),
+            ("erx1234567", ProjectKind::Experiment),
+            ("SRS123456", ProjectKind::Sample),
+            ("DRS123456", ProjectKind::Sample),
+            ("SAMN12345678", ProjectKind::BioSample),
+            ("samea123", ProjectKind::BioSample),
+            ("SAMD00012345", ProjectKind::BioSample),
+        ] {
+            match parse_input(input) {
+                Ok(InputAccession::Project(p)) if p.kind == kind => {}
+                other => panic!("{input}: unexpected {other:?}"),
+            }
+        }
+        assert_eq!(parse_input("srx123456").unwrap().to_string(), "SRX123456");
+        assert!(parse_input("SRX123").is_err());
+        assert!(parse_input("SAMN").is_err());
+        assert!(parse_input("SAMN12x").is_err());
+    }
 
     #[test]
     fn parse_input_run_accession() {

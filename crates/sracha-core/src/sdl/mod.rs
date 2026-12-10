@@ -572,6 +572,8 @@ impl SdlClient {
         let term = match project.kind {
             ProjectKind::Study => format!("{accession}[accn]"),
             ProjectKind::BioProject => format!("{accession}[bioproject]"),
+            ProjectKind::Experiment | ProjectKind::Sample => format!("{accession}[accn]"),
+            ProjectKind::BioSample => format!("{accession}[biosample]"),
         };
 
         tracing::info!("{accession}: resolving project to run accessions via EUtils");
