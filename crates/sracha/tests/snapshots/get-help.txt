@@ -4,7 +4,7 @@ Usage: sracha get [OPTIONS] [ACCESSIONS]...
 
 Arguments:
   [ACCESSIONS]...
-          SRA accession(s) to download and convert (run, study, or BioProject)
+          SRA accession(s) to download and convert (run, experiment, study, sample, BioProject, or BioSample)
 
 Options:
       --accession-list <ACCESSION_LIST>
