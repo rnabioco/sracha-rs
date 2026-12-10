@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.0 (2026-12-09)
+
+### Features
+
+- `sracha get`, `fetch`, and `info` accept experiment (SRX/ERX/DRX), sample
+  (SRS/ERS/DRS), and BioSample (SAMN/SAMEA/SAMEG/SAMD) accessions and expand
+  them to their runs, like studies and BioProjects ([#236]).
+
+[#236]: https://github.com/rnabioco/sracha-rs/pull/236
+
 ## 0.11.0 (2026-12-07)
 
 ### Features
