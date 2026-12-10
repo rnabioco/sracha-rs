@@ -25,6 +25,8 @@ Examples:
   Download all runs from a BioProject or study:
     sracha get PRJNA675068
     sracha get SRP123456
+    sracha get SRX1317390
+    sracha get SAMN04096083
 
   Download from an accession list file:
     sracha get --accession-list SRR_Acc_List.txt
@@ -194,7 +196,7 @@ impl From<DumpFormat> for sracha_core::vdb::dump::DumpFormat {
 
 #[derive(Args)]
 pub struct FetchArgs {
-    /// SRA accession(s) to download (run, study, or BioProject)
+    /// SRA accession(s) to download (run, experiment, study, sample, BioProject, or BioSample)
     pub accessions: Vec<String>,
 
     /// Read accessions from a file (one per line)
@@ -484,7 +486,7 @@ pub struct FastqArgs {
     |a| a.help("Write to stdout (stream interleaved FASTQ, auto-delete temp SRA)")
 ))]
 pub struct GetArgs {
-    /// SRA accession(s) to download and convert (run, study, or BioProject)
+    /// SRA accession(s) to download and convert (run, experiment, study, sample, BioProject, or BioSample)
     pub accessions: Vec<String>,
 
     /// Read accessions from a file (one per line)

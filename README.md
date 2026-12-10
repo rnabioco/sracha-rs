@@ -10,7 +10,7 @@ Fast SRA downloader and FASTQ converter, written in pure Rust.
 
 - **Fast** -- 5-13x faster than `fasterq-dump` on typical SRA files
 - **One command** -- download, convert to FASTQ, and compress
-- **Batch input** -- accessions, BioProjects (PRJNA), studies (SRP), or a file via `--accession-list`
+- **Batch input** -- accessions, BioProjects (PRJNA), studies (SRP), experiments (SRX), BioSamples (SAMN), or a file via `--accession-list`
 - **gzip or zstd output** -- parallel compression, or plain FASTQ
 - **FASTA output** -- `--fasta` drops quality scores
 - **SRA and SRA-lite** -- full or simplified quality scores
