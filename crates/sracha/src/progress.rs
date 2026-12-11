@@ -21,7 +21,7 @@ impl Spinner {
     pub fn start(message: impl Into<String>) -> Self {
         let message = message.into();
         if std::io::stderr().is_terminal() {
-            let pb = ProgressBar::new_spinner();
+            let pb = sracha_core::pipeline::multi_progress().add(ProgressBar::new_spinner());
             pb.set_style(
                 ProgressStyle::with_template("{spinner:.cyan} {msg}")
                     .expect("valid spinner template")

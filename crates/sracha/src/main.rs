@@ -461,6 +461,12 @@ async fn main() -> Result<()> {
                 "Resolved {} accession(s)",
                 style::count(resolved_all.len()),
             ));
+            sracha_core::pipeline::set_accession_order(
+                &resolved_all
+                    .iter()
+                    .map(|r| r.accession.clone())
+                    .collect::<Vec<_>>(),
+            );
             for (acc, message) in &unresolved {
                 eprintln!(
                     "{} {}: {message} (continuing; use --fail-fast to stop at the first failure)",

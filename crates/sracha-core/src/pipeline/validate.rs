@@ -152,7 +152,8 @@ pub fn run_validate(
     let decode_pb = if progress {
         Some(make_styled_pb(
             num_blobs as u64,
-            "  {elapsed_precise} [{bar:40.cyan}] {pos}/{len} blobs  {per_sec}  eta {eta}",
+            "  {prefix:<30} {elapsed_precise} [{bar:40.cyan}] {pos}/{len} blobs  {per_sec}  eta {eta}",
+            &format!("{}validate {label}", super::order_tag(&label)),
         ))
     } else {
         None
@@ -277,7 +278,8 @@ pub fn run_validate(
         let total = std::fs::metadata(sra_path).map(|m| m.len()).unwrap_or(0);
         Some(make_styled_pb(
             total,
-            "  {elapsed_precise} [{bar:40.cyan}] {bytes}/{total_bytes}  {bytes_per_sec}  md5",
+            "  {prefix:<30} {elapsed_precise} [{bar:40.cyan}] {bytes}/{total_bytes}  {bytes_per_sec}  md5",
+            &format!("{}md5 {label}", super::order_tag(&label)),
         ))
     } else {
         None

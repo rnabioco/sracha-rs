@@ -106,11 +106,42 @@ impl indicatif::TermLike for LogTarget {
     }
 }
 
+/// The process-wide [`indicatif::MultiProgress`] all bars and spinners share,
+/// so concurrent bars never overwrite each other.
+pub fn multi_progress() -> &'static indicatif::MultiProgress {
+    static MULTI: std::sync::OnceLock<indicatif::MultiProgress> = std::sync::OnceLock::new();
+    MULTI.get_or_init(indicatif::MultiProgress::new)
+}
+
+static ACCESSION_ORDER: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Record the run order so progress bars can be tagged `[i/N]`.
+/// Only set when more than one accession will be processed.
+pub fn set_accession_order(accessions: &[String]) {
+    if accessions.len() > 1 {
+        let _ = ACCESSION_ORDER.set(accessions.to_vec());
+    }
+}
+
+/// `"[i/N] "` for a known accession in a multi-run job, else `""`.
+pub(crate) fn order_tag(accession: &str) -> String {
+    ACCESSION_ORDER
+        .get()
+        .and_then(|v| v.iter().position(|a| a == accession).map(|i| (i, v.len())))
+        .map(|(i, n)| format!("[{}/{n}] ", i + 1))
+        .unwrap_or_default()
+}
+
 /// Create a progress bar with the project's standard style.
-pub(crate) fn make_styled_pb(total: u64, template: &str) -> indicatif::ProgressBar {
+///
+/// On a TTY every bar is registered with one shared [`indicatif::MultiProgress`]
+/// so concurrent bars (e.g. a prefetch download overlapping a decode) stack on
+/// separate lines instead of overwriting each other. `prefix` labels the bar
+/// (use `{prefix}` in the template) so users can tell which accession it is.
+pub(crate) fn make_styled_pb(total: u64, template: &str, prefix: &str) -> indicatif::ProgressBar {
     use std::io::IsTerminal;
     let pb = if std::io::stderr().is_terminal() {
-        indicatif::ProgressBar::new(total)
+        multi_progress().add(indicatif::ProgressBar::new(total))
     } else {
         let target = indicatif::ProgressDrawTarget::term_like_with_hz(Box::new(LogTarget), 1);
         indicatif::ProgressBar::with_draw_target(Some(total), target)
@@ -121,6 +152,7 @@ pub(crate) fn make_styled_pb(total: u64, template: &str) -> indicatif::ProgressB
             .expect("valid progress bar template")
             .progress_chars("━╸─"),
     );
+    pb.set_prefix(prefix.to_string());
     pb
 }
 
@@ -646,7 +678,8 @@ fn decode_and_write(
     let decode_pb = if config.progress {
         Some(make_styled_pb(
             num_blobs as u64,
-            "  {elapsed_precise} [{bar:40.cyan}] {pos}/{len} blobs  {per_sec}  eta {eta}",
+            "  {prefix:<30} {elapsed_precise} [{bar:40.cyan}] {pos}/{len} blobs  {per_sec}  eta {eta}",
+            &format!("{}decode {accession}", order_tag(accession)),
         ))
     } else {
         None
