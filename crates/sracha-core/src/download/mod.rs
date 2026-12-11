@@ -772,10 +772,20 @@ fn delete_progress(path: &Path) {
 }
 
 /// Create a progress bar for the download.
-fn make_progress_bar(total_size: u64) -> indicatif::ProgressBar {
+fn make_progress_bar(total_size: u64, output: &Path) -> indicatif::ProgressBar {
+    // Temp files are `.sracha-tmp-<ACC>.sra`; recover `<ACC>` for the label.
+    let name = output
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let acc = name
+        .strip_prefix(".sracha-tmp-")
+        .unwrap_or(&name)
+        .trim_end_matches(".sra");
     crate::pipeline::make_styled_pb(
         total_size,
-        "  {elapsed_precise} [{bar:40.cyan}] {bytes}/{total_bytes}  {bytes_per_sec}  eta {eta}",
+        "  {prefix:<30} {elapsed_precise} [{bar:40.cyan}] {bytes}/{total_bytes}  {bytes_per_sec}  eta {eta}",
+        &format!("{}download {acc}", crate::pipeline::order_tag(acc)),
     )
 }
 
@@ -1054,7 +1064,7 @@ pub async fn download_file(
             bytes_transferred = bytes_remaining;
 
             let pb: Option<std::sync::Arc<indicatif::ProgressBar>> = if config.progress {
-                let pb = std::sync::Arc::new(make_progress_bar(bytes_remaining));
+                let pb = std::sync::Arc::new(make_progress_bar(bytes_remaining, output_path));
                 if already_done > 0 {
                     // Show that we're resuming.
                     pb.set_message(format!("resuming ({already_done}/{total_chunks} cached)"));
@@ -1263,7 +1273,10 @@ pub async fn download_file(
         bytes_transferred = bytes_remaining;
 
         let pb: Option<std::sync::Arc<indicatif::ProgressBar>> = if config.progress {
-            Some(std::sync::Arc::new(make_progress_bar(bytes_remaining)))
+            Some(std::sync::Arc::new(make_progress_bar(
+                bytes_remaining,
+                output_path,
+            )))
         } else {
             None
         };
