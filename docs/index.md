@@ -1,6 +1,6 @@
 # 🌶️ sracha 🌶️
 
-[![Bioconda](https://anaconda.org/bioconda/sracha/badges/version.svg?v=2)](https://anaconda.org/bioconda/sracha)
+[![Bioconda](https://anaconda.org/bioconda/sracha/badges/version.svg?v=1)](https://anaconda.org/bioconda/sracha)
 
 Fast SRA downloader and FASTQ converter, written in pure Rust.
 
@@ -124,7 +124,7 @@ or let the `conda` directive resolve it:
 ```groovy
 process SRACHA_GET {
     container 'quay.io/biocontainers/sracha:0.10.1--h54198d6_0'
-    // or: conda 'bioconda::sracha=0.10.1'
+    // or: conda 'bioconda::sracha=0.12.0'
     // ...
 }
 ```
