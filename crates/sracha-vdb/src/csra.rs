@@ -11,7 +11,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::alignment::AlignmentCursor;
+use crate::alignment::{AlignmentCursor, AlignmentRowScratch};
 use crate::cache::{CachedColumn, ColLabel, ColumnKind};
 use crate::error::{Error, Result};
 use crate::inspect;
@@ -20,7 +20,10 @@ use crate::kdb::ColumnReader;
 use crate::reference::ReferenceCursor;
 use crate::reference::ReferenceLayout;
 use crate::refseq::RefSeqStore;
-use crate::restore::{align_restore_read, seq_restore_read_into};
+use crate::restore::{
+    SRA_READ_TYPE_FORWARD, SRA_READ_TYPE_REVERSE, align_restore_read, align_restore_read_into,
+    reverse_complement_4na, seq_restore_read_into,
+};
 
 /// Given a `.sra` path, return the canonical `.sra.vdbcache` sibling path
 /// (NCBI's default layout — `sracha fetch` saves the vdbcache with that
@@ -221,6 +224,9 @@ pub struct CsraShared {
     /// Open `RD_FILTER` so spots carry per-read `READ_FILTER` values. Off by
     /// default: only `--read-filter` needs them.
     pub read_filter: bool,
+    /// Skip opening and decompressing `SEQUENCE.QUALITY` (e.g. for `--fasta`
+    /// output, where quality bytes are never emitted).
+    pub skip_quality: bool,
 }
 
 pub struct CsraCursor {
@@ -237,7 +243,7 @@ pub struct CsraCursor {
     /// Per-read `READ_FILTER`. Only opened when requested via
     /// [`CsraShared::read_filter`], and absent on some archives.
     read_filter: Option<CachedColumn>,
-    quality: CachedColumn,
+    quality: Option<CachedColumn>,
     /// `CMP_LINKAGE_GROUP`: the linkage group of spots with no alignment
     /// (their `PRIMARY_ALIGNMENT.LINKAGE_GROUP` row does not exist). Only
     /// opened when requested via [`CsraShared::linkage_group`].
@@ -289,6 +295,59 @@ pub struct SpotScratch {
     altmask: Vec<u8>,
 }
 
+/// Per-spot offsets into a [`SpotBatch`]'s flat buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchSpotMeta {
+    pub row_id: i64,
+    pub base_start: usize,
+    pub base_len: usize,
+    pub qual_start: usize,
+    pub qual_len: usize,
+    pub read_start: usize,
+    pub read_count: usize,
+}
+
+/// One deferred aligned read within a [`SpotBatch`], sorted by `align_id`
+/// before lookup so `PRIMARY_ALIGNMENT` and `REFERENCE`/`RefSeq` blobs are
+/// scanned monotonically rather than randomly thrashed.
+#[derive(Debug, Clone, Copy)]
+struct AlignedReadTask {
+    align_id: i64,
+    dst_off: usize,
+    len: u32,
+    reverse: bool,
+}
+
+/// Reusable per-worker batch buffers for [`CsraCursor::read_spots_batch_into`].
+#[derive(Debug, Default)]
+pub struct SpotBatch {
+    pub spots: Vec<BatchSpotMeta>,
+    /// Reconstructed 4na-bin bases concatenated across all spots in the batch.
+    pub bases: Vec<u8>,
+    /// Raw Phred quality bytes concatenated across all spots (empty when
+    /// `CsraShared::skip_quality` is set).
+    pub quality: Vec<u8>,
+    /// Per-read lengths concatenated across all spots.
+    pub read_lens: Vec<u32>,
+    /// Per-read INSDC `xread_type` bytes concatenated across all spots.
+    pub read_types: Vec<u8>,
+    /// Per-read `READ_FILTER` values, laid out like `read_types`; empty
+    /// unless `CsraShared::read_filter` is set and the column exists.
+    pub read_filter: Vec<u8>,
+    // Internal scratch reused across batches.
+    tasks: Vec<AlignedReadTask>,
+    align_ids: Vec<i64>,
+    spot_read_lens: Vec<u32>,
+    spot_read_types: Vec<u8>,
+    spot_read_filter: Vec<u8>,
+    spot_cmp_read: Vec<u8>,
+    spot_altmask: Vec<u8>,
+    spot_quality: Vec<u8>,
+    pa_scratch: AlignmentRowScratch,
+    ref_scratch: Vec<u8>,
+    ref_alt_scratch: Vec<u8>,
+}
+
 impl CsraCursor {
     pub fn open<R: Read + Seek>(archive: &mut KarArchive<R>, sra_path: &Path) -> Result<Self> {
         Self::open_any::<R>(archive, sra_path, None)
@@ -321,6 +380,7 @@ impl CsraCursor {
         let refseqs = shared.and_then(|s| s.refseqs.as_ref());
         let layout = shared.and_then(|s| s.reference.as_ref());
         let want_lg = shared.is_some_and(|s| s.linkage_group);
+        let skip_quality = shared.is_some_and(|s| s.skip_quality);
         // SEQUENCE-side columns always live in the main archive — the
         // vdbcache only carries the alignment + reference halves.
         let col_base = inspect::column_base_path_public(main, Some("SEQUENCE"))?;
@@ -395,11 +455,13 @@ impl CsraCursor {
         };
         // Same QUALITY/ORIGINAL_QUALITY duality the plain cursor handles
         // (see `cursor.rs`); bam-load-produced cSRA often has only the
-        // latter.
-        let quality = if archive_has_seq_column(main, &col_base, "QUALITY") {
-            open_col(main, "QUALITY")?
+        // latter. Skipped entirely when `skip_quality` is set (FASTA output).
+        let quality = if skip_quality {
+            None
+        } else if archive_has_seq_column(main, &col_base, "QUALITY") {
+            Some(open_col(main, "QUALITY")?)
         } else {
-            open_col(main, "ORIGINAL_QUALITY")?
+            Some(open_col(main, "ORIGINAL_QUALITY")?)
         };
 
         let primary_in_main = archive_has_table(main, "PRIMARY_ALIGNMENT");
@@ -468,7 +530,8 @@ impl CsraCursor {
             read_type: CachedColumn::new(read_type, ColumnKind::Zip)
                 .labelled(ColLabel::SeqReadType),
             read_filter: read_filter.map(|c| CachedColumn::new(c, ColumnKind::Zip)),
-            quality: CachedColumn::new(quality, ColumnKind::Zip).labelled(ColLabel::SeqQuality),
+            quality: quality
+                .map(|c| CachedColumn::new(c, ColumnKind::Zip).labelled(ColLabel::SeqQuality)),
             cmp_linkage_group: cmp_linkage_group.map(|c| CachedColumn::new(c, ColumnKind::Zip)),
             alignment,
             reference,
@@ -613,7 +676,11 @@ impl CsraCursor {
             alt.read_byte_row_into(row_id, &mut sc.altmask)?;
             crate::refseq::overlay_altread(&mut sc.cmp_read, &sc.altmask);
         }
-        self.quality.read_byte_row_into(row_id, &mut sc.quality)?;
+        if let Some(q) = &self.quality {
+            q.read_byte_row_into(row_id, &mut sc.quality)?;
+        } else {
+            sc.quality.clear();
+        }
 
         if sc.read_lens.len() != sc.align_ids.len() || sc.read_types.len() != sc.align_ids.len() {
             return Err(Error::Format(format!(
@@ -648,6 +715,219 @@ impl CsraCursor {
             },
             &mut sc.bases,
         )
+    }
+
+    /// Decode a contiguous range of spots `[start, end)` into reusable batch
+    /// buffers, sorting aligned-read lookups by `PRIMARY_ALIGNMENT` row id.
+    ///
+    /// Sorting converts random-access thrashing across `PRIMARY_ALIGNMENT` and
+    /// `REFERENCE`/`RefSeq` blobs into a monotonic linear scan while returning
+    /// every spot's bases and quality in exact original spot-id order.
+    pub fn read_spots_batch_into(&self, start: i64, end: i64, batch: &mut SpotBatch) -> Result<()> {
+        batch.spots.clear();
+        batch.bases.clear();
+        batch.quality.clear();
+        batch.read_lens.clear();
+        batch.read_types.clear();
+        batch.read_filter.clear();
+        batch.tasks.clear();
+
+        let n_spots = end.saturating_sub(start) as usize;
+        batch.spots.reserve(n_spots);
+
+        // Pass 1: sequential scan over SEQUENCE columns (100% blob-cache hit).
+        for row_id in start..end {
+            self.primary_alignment_id
+                .read_i64_row_into(row_id, &mut batch.align_ids)?;
+            self.read_len.row_into(row_id, &mut batch.spot_read_lens)?;
+            self.read_type
+                .read_byte_row_into(row_id, &mut batch.spot_read_types)?;
+
+            let num_reads = batch.align_ids.len();
+            if batch.spot_read_lens.len() != num_reads || batch.spot_read_types.len() != num_reads {
+                return Err(Error::Format(format!(
+                    "csra row {row_id}: inconsistent per-read array lengths \
+                     (align_ids={num_reads}, read_lens={}, read_types={})",
+                    batch.spot_read_lens.len(),
+                    batch.spot_read_types.len(),
+                )));
+            }
+
+            let has_unaligned = batch.align_ids.iter().any(|&id| id <= 0);
+            batch.spot_cmp_read.clear();
+            if has_unaligned && let Some(c) = &self.cmp_read {
+                c.append_2na_range(row_id, 0, usize::MAX, &mut batch.spot_cmp_read)?;
+                if let Some(alt) = &self.cmp_altread
+                    && !batch.spot_cmp_read.is_empty()
+                {
+                    alt.read_byte_row_into(row_id, &mut batch.spot_altmask)?;
+                    crate::refseq::overlay_altread(&mut batch.spot_cmp_read, &batch.spot_altmask);
+                }
+            }
+
+            let qual_start = batch.quality.len();
+            let qual_len = if let Some(q) = &self.quality {
+                q.read_byte_row_into(row_id, &mut batch.spot_quality)?;
+                batch.quality.extend_from_slice(&batch.spot_quality);
+                batch.spot_quality.len()
+            } else {
+                0
+            };
+
+            let read_start = batch.read_lens.len();
+            batch.read_lens.extend_from_slice(&batch.spot_read_lens);
+            batch.read_types.extend_from_slice(&batch.spot_read_types);
+            if let Some(c) = &self.read_filter {
+                c.read_byte_row_into(row_id, &mut batch.spot_read_filter)?;
+                // Keep one value per read; a missing one counts as `pass`.
+                batch.spot_read_filter.resize(num_reads, 0);
+                batch.read_filter.extend_from_slice(&batch.spot_read_filter);
+            }
+
+            let base_start = batch.bases.len();
+            let total_spot_bases: usize = batch.spot_read_lens.iter().map(|&n| n as usize).sum();
+            batch.bases.resize(base_start + total_spot_bases, 0);
+
+            let mut dst = base_start;
+            let mut cmp_cursor = 0usize;
+            for i in 0..num_reads {
+                let len = batch.spot_read_lens[i] as usize;
+                let align_id = batch.align_ids[i];
+                if align_id > 0 {
+                    let rt = batch.spot_read_types[i];
+                    let reverse = if rt & SRA_READ_TYPE_FORWARD != 0 {
+                        false
+                    } else if rt & SRA_READ_TYPE_REVERSE != 0 {
+                        true
+                    } else {
+                        return Err(Error::Format(format!(
+                            "seq_restore_read: read {i} has READ_TYPE={rt:#x} without FORWARD or REVERSE bit"
+                        )));
+                    };
+                    batch.tasks.push(AlignedReadTask {
+                        align_id,
+                        dst_off: dst,
+                        len: len as u32,
+                        reverse,
+                    });
+                } else {
+                    let cmp_end = cmp_cursor + len;
+                    if cmp_end > batch.spot_cmp_read.len() {
+                        return Err(Error::Format(format!(
+                            "seq_restore_read: read {i} wants {len} unaligned bases at offset {cmp_cursor}, cmp_rd has {}",
+                            batch.spot_cmp_read.len()
+                        )));
+                    }
+                    batch.bases[dst..dst + len]
+                        .copy_from_slice(&batch.spot_cmp_read[cmp_cursor..cmp_end]);
+                    cmp_cursor = cmp_end;
+                }
+                dst += len;
+            }
+
+            batch.spots.push(BatchSpotMeta {
+                row_id,
+                base_start,
+                base_len: total_spot_bases,
+                qual_start,
+                qual_len,
+                read_start,
+                read_count: num_reads,
+            });
+        }
+
+        // Pass 2: sort aligned reads by alignment_id so PRIMARY_ALIGNMENT and
+        // REFERENCE / RefSeq blobs are visited monotonically (eliminating
+        // cross-blob cache thrashing) with zero per-read heap allocations.
+        batch.tasks.sort_unstable_by_key(|t| t.align_id);
+
+        for &task in &batch.tasks {
+            self.alignment
+                .read_row_lazy_into(task.align_id, &mut batch.pa_scratch)?;
+            let expected_len = task.len as usize;
+            let dst_slice = &mut batch.bases[task.dst_off..task.dst_off + expected_len];
+
+            if batch.pa_scratch.ref_offset.is_empty() {
+                // Ungapped fast path (no indels/splices/clips): ref_span == expected_len.
+                self.reference.fetch_span_into(
+                    batch.pa_scratch.global_ref_start,
+                    expected_len as u32,
+                    &mut batch.ref_scratch,
+                    &mut batch.ref_alt_scratch,
+                )?;
+                if batch.ref_scratch.len() < expected_len {
+                    return Err(Error::Format(format!(
+                        "align_restore_read: ref_read ({}) shorter than ungapped read ({expected_len})",
+                        batch.ref_scratch.len()
+                    )));
+                }
+                dst_slice.copy_from_slice(&batch.ref_scratch[..expected_len]);
+                if !batch.pa_scratch.mismatch.is_empty() {
+                    if batch.pa_scratch.has_mismatch.len() != expected_len {
+                        return Err(Error::Format(format!(
+                            "seq_restore_read: alignment {} returned {} bases, expected {}",
+                            task.align_id,
+                            batch.pa_scratch.has_mismatch.len(),
+                            expected_len
+                        )));
+                    }
+                    let mut mmi = 0usize;
+                    let mm = &batch.pa_scratch.mismatch;
+                    for (di, &flag) in batch.pa_scratch.has_mismatch.iter().enumerate() {
+                        if flag != 0 {
+                            let m = *mm.get(mmi).ok_or_else(|| {
+                                Error::Format(format!(
+                                    "align_restore_read: mismatch cursor {mmi} past array of {}",
+                                    mm.len()
+                                ))
+                            })?;
+                            dst_slice[di] = m;
+                            mmi += 1;
+                        }
+                    }
+                }
+            } else {
+                // Gapped / clipped path: ensure both flag arrays have length expected_len.
+                if batch.pa_scratch.has_ref_offset.len() != expected_len {
+                    return Err(Error::Format(format!(
+                        "seq_restore_read: alignment {} returned {} bases, expected {}",
+                        task.align_id,
+                        batch.pa_scratch.has_ref_offset.len(),
+                        expected_len
+                    )));
+                }
+                if batch.pa_scratch.mismatch.is_empty() {
+                    batch.pa_scratch.has_mismatch.resize(expected_len, 0);
+                } else if batch.pa_scratch.has_mismatch.len() != expected_len {
+                    return Err(Error::Format(format!(
+                        "seq_restore_read: alignment {} returned {} bases, expected {}",
+                        task.align_id,
+                        batch.pa_scratch.has_mismatch.len(),
+                        expected_len
+                    )));
+                }
+                let ref_span = batch.pa_scratch.ref_span();
+                self.reference.fetch_span_into(
+                    batch.pa_scratch.global_ref_start,
+                    ref_span,
+                    &mut batch.ref_scratch,
+                    &mut batch.ref_alt_scratch,
+                )?;
+                align_restore_read_into(
+                    &batch.ref_scratch,
+                    &batch.pa_scratch.has_mismatch,
+                    &batch.pa_scratch.mismatch,
+                    &batch.pa_scratch.has_ref_offset,
+                    &batch.pa_scratch.ref_offset,
+                    dst_slice,
+                )?;
+            }
+            if task.reverse {
+                reverse_complement_4na(dst_slice);
+            }
+        }
+
+        Ok(())
     }
 }
 
