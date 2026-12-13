@@ -218,15 +218,21 @@ const UNPACK_BITS: [[u8; 8]; 256] = {
 /// within each byte) into one 0/1 byte per bit. `None` when the range runs
 /// past `bytes`. A byte at a time through [`UNPACK_BITS`] rather than a
 /// bounds-checked shift per bit.
-fn unpack_bit_row(bytes: &[u8], start_bits: usize, len_bits: usize) -> Option<Vec<u8>> {
+fn unpack_bit_row_into(
+    bytes: &[u8],
+    start_bits: usize,
+    len_bits: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    out.clear();
     if len_bits == 0 {
-        return Some(Vec::new());
+        return Some(());
     }
     let first = start_bits / 8;
     let head = start_bits % 8;
     let last = (start_bits + len_bits).div_ceil(8);
     let src = bytes.get(first..last)?;
-    let mut out = Vec::with_capacity(src.len() * 8);
+    out.reserve(src.len() * 8);
     for &b in src {
         out.extend_from_slice(&UNPACK_BITS[b as usize]);
     }
@@ -234,6 +240,13 @@ fn unpack_bit_row(bytes: &[u8], start_bits: usize, len_bits: usize) -> Option<Ve
         out.copy_within(head..head + len_bits, 0);
     }
     out.truncate(len_bits);
+    Some(())
+}
+
+#[cfg(test)]
+fn unpack_bit_row(bytes: &[u8], start_bits: usize, len_bits: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    unpack_bit_row_into(bytes, start_bits, len_bits, &mut out)?;
     Some(out)
 }
 
@@ -367,12 +380,20 @@ impl CachedColumn {
     /// is MSB-first within each byte, matching `HAS_MISMATCH` /
     /// `HAS_REF_OFFSET`.
     pub fn read_bool_row(&self, row_id: i64) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_bool_row_into(row_id, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`read_bool_row`](Self::read_bool_row) into a caller-owned buffer
+    /// (cleared first), avoiding per-row heap allocations.
+    pub fn read_bool_row_into(&self, row_id: i64, out: &mut Vec<u8>) -> Result<()> {
         debug_assert!(matches!(self.kind, ColumnKind::Zip));
         self.with_blob(row_id, |blob, logical_offset| {
             let extent = blob.extent(logical_offset)?;
             let start_bits = extent.offset as usize;
             let len_bits = extent.len as usize;
-            unpack_bit_row(&blob.bytes, start_bits, len_bits).ok_or_else(|| {
+            unpack_bit_row_into(&blob.bytes, start_bits, len_bits, out).ok_or_else(|| {
                 let bit_idx = (blob.bytes.len() * 8).max(start_bits);
                 Error::Format(format!("bool row {row_id}: bit {bit_idx} past payload"))
             })
@@ -408,8 +429,18 @@ impl CachedColumn {
     }
 
     /// Variable-length i32 record (REF_OFFSET).
+    #[allow(dead_code)]
     pub fn read_i32_row(&self, row_id: i64) -> Result<Vec<i32>> {
+        let mut out = Vec::new();
+        self.read_i32_row_into(row_id, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`read_i32_row`](Self::read_i32_row) into a caller-owned buffer
+    /// (cleared first), avoiding per-row heap allocations.
+    pub fn read_i32_row_into(&self, row_id: i64, out: &mut Vec<i32>) -> Result<()> {
         debug_assert!(matches!(self.kind, ColumnKind::Irzip { elem_bits: 32 }));
+        out.clear();
         self.with_blob(row_id, |blob, logical_offset| {
             let extent = blob.extent(logical_offset)?;
             let start = (extent.offset as usize) * 4;
@@ -421,12 +452,14 @@ impl CachedColumn {
                     blob.bytes.len()
                 )));
             }
-            Ok(blob.bytes[start..end]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| i32::from_le_bytes(c))
-                .collect())
+            out.extend(
+                blob.bytes[start..end]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| i32::from_le_bytes(c)),
+            );
+            Ok(())
         })
     }
 
@@ -586,6 +619,42 @@ impl CachedColumn {
         })
     }
 
+    /// Copy the raw 2na-packed bytes of a single row (`row_id`) plus its exact
+    /// base length, appending the packed bytes (byte-aligned at bit 0) to `out`.
+    pub fn append_raw_2na_row(&self, row_id: i64, out: &mut Vec<u8>) -> Result<usize> {
+        debug_assert!(matches!(self.kind, ColumnKind::TwoNa));
+        self.with_blob(row_id, |blob, logical_offset| {
+            let (start_bases, len_bases) = two_na_extent(blob, logical_offset)?;
+            if len_bases == 0 {
+                return Ok(0);
+            }
+            let last_byte = (start_bases + len_bases - 1) / 4;
+            if last_byte >= blob.bytes.len() {
+                return Err(Error::Format(format!(
+                    "2na row {row_id}: bit {} past payload",
+                    (start_bases + len_bases - 1) * 2
+                )));
+            }
+            let n_bytes = len_bases.div_ceil(4);
+            if start_bases.is_multiple_of(4) {
+                let b0 = start_bases / 4;
+                out.extend_from_slice(&blob.bytes[b0..b0 + n_bytes]);
+            } else {
+                // Rare non-byte-aligned start: shift 2na stream to bit 0.
+                let shift = (start_bases % 4) * 2;
+                let rshift = 8 - shift;
+                let b0 = start_bases / 4;
+                out.reserve(n_bytes);
+                for i in 0..n_bytes {
+                    let hi = blob.bytes[b0 + i] << shift;
+                    let lo = blob.bytes.get(b0 + i + 1).copied().unwrap_or(0) >> rshift;
+                    out.push(hi | lo);
+                }
+            }
+            Ok(len_bases)
+        })
+    }
+
     /// Bases in a 2na row, without unpacking any of them. Callers need
     /// this to place a right-aligned ALTREAD mask when they are only
     /// reading part of the row.
@@ -619,7 +688,7 @@ static LUT_2NA_BYTE: [[u8; 4]; 256] = {
 /// Append `len` bases starting at base index `start` of the 2na-packed
 /// `bytes` to `out` as 4na nibbles. The caller guarantees the range lies
 /// inside `bytes`.
-fn unpack_2na_to_4na(bytes: &[u8], start: usize, len: usize, out: &mut Vec<u8>) {
+pub(crate) fn unpack_2na_to_4na(bytes: &[u8], start: usize, len: usize, out: &mut Vec<u8>) {
     out.reserve(len);
     let mut remaining = len;
     let mut byte_idx = start / 4;

@@ -22,9 +22,11 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::cache::{CachedColumn, ColLabel, ColumnKind};
+use crate::cache::{
+    CachedColumn, ColLabel, ColumnKind, unpack_2na_to_4na as unpack_2na_slice_to_4na,
+};
 use crate::error::{Error, Result};
 use crate::inspect;
 use crate::kar::KarArchive;
@@ -148,13 +150,26 @@ pub struct RefSeqStore {
     objects: HashMap<String, Arc<RefSeqObject>>,
 }
 
+/// Fully decoded 2na reference chromosome + sparse non-empty ALTREAD masks,
+/// materialized lazily once per touched chromosome and shared lock-free across
+/// every decode thread via `OnceLock`.
+struct DecodedRefSeq {
+    packed_2na: Vec<u8>,
+    chunk_byte_start: Vec<u32>,
+    chunk_len: Vec<u32>,
+    alt_masks: HashMap<u32, Box<[u8]>>,
+}
+
 /// Where an opened refseq object keeps its bases.
 enum RefSeqBases {
     /// Physical `READ` (+ optional `ALTREAD`) columns, chunked at
-    /// `max_seq_len` bases per row. The layout for whole chromosomes.
+    /// `max_seq_len` bases per row. Materialized lazily on first access into
+    /// `decoded` so all threads share a flat 2na buffer with zero blob thrashing.
     Columns {
         read: Arc<ColumnReader>,
         altread: Option<Arc<ColumnReader>>,
+        decoded: OnceLock<Arc<DecodedRefSeq>>,
+        init_lock: Mutex<()>,
     },
     /// The whole sequence inlined in static metadata (`col/READ/row`), with
     /// no physical columns at all. Short references are stored this way —
@@ -202,7 +217,7 @@ impl RefSeqStore {
         self.objects.get(seq_id).is_some_and(|o| o.circular)
     }
 
-    fn get(&self, seq_id: &str) -> Option<&Arc<RefSeqObject>> {
+    pub fn get(&self, seq_id: &str) -> Option<&Arc<RefSeqObject>> {
         self.objects.get(seq_id)
     }
 }
@@ -238,6 +253,8 @@ impl RefSeqObject {
                     RefSeqBases::Columns {
                         read: Arc::new(read),
                         altread: altread.map(Arc::new),
+                        decoded: OnceLock::new(),
+                        init_lock: Mutex::new(()),
                     },
                     first_row,
                     row_count,
@@ -409,40 +426,168 @@ fn meta_u64(nodes: &[crate::metadata::MetaNode], path: &str) -> Option<u64> {
     meta_uint(nodes, path, 8)
 }
 
+impl RefSeqObject {
+    pub fn is_circular(&self) -> bool {
+        self.circular
+    }
+
+    fn materialize_columns(
+        read: &Arc<ColumnReader>,
+        altread: Option<&Arc<ColumnReader>>,
+        first_row: i64,
+        row_count: u64,
+        max_seq_len: u32,
+    ) -> Result<Arc<DecodedRefSeq>> {
+        let n = row_count as usize;
+        let read_col = CachedColumn::from_shared(read.clone(), ColumnKind::TwoNa)
+            .labelled(ColLabel::RefSeqRead);
+        let alt_col = altread.map(|c| {
+            CachedColumn::from_shared(c.clone(), ColumnKind::Zip).labelled(ColLabel::RefSeqAltread)
+        });
+        let est_bytes = n.saturating_mul((max_seq_len as usize).div_ceil(4));
+        let mut packed_2na = Vec::with_capacity(est_bytes);
+        let mut chunk_byte_start = Vec::with_capacity(n);
+        let mut chunk_len = Vec::with_capacity(n);
+        let mut alt_masks: HashMap<u32, Box<[u8]>> = HashMap::new();
+        let mut alt_buf: Vec<u8> = Vec::new();
+
+        for i in 0..n {
+            let row = first_row + i as i64;
+            chunk_byte_start.push(packed_2na.len() as u32);
+            let len_bases = read_col.append_raw_2na_row(row, &mut packed_2na)?;
+            chunk_len.push(len_bases as u32);
+            if let Some(alt) = &alt_col {
+                alt.read_byte_row_into(row, &mut alt_buf)?;
+                if !alt_buf.is_empty() && alt_buf.iter().any(|&b| b != 0) {
+                    alt_masks.insert(i as u32, alt_buf.as_slice().into());
+                }
+            }
+        }
+        Ok(Arc::new(DecodedRefSeq {
+            packed_2na,
+            chunk_byte_start,
+            chunk_len,
+            alt_masks,
+        }))
+    }
+
+    /// Append `len` reference bases as 4na-bin bytes starting at 0-based `pos`
+    /// directly into `out`, using the shared flat 2na buffer (zero blob thrashing).
+    pub fn bases_at_into(&self, pos: u64, len: usize, out: &mut Vec<u8>) -> Result<()> {
+        let mut pos = if self.circular && self.total_seq_len > 0 {
+            pos % self.total_seq_len
+        } else {
+            pos
+        };
+
+        match &self.bases {
+            RefSeqBases::Inline(all) => {
+                let start = pos as usize;
+                let end = start + len;
+                if end > all.len() {
+                    return Err(Error::Format(format!(
+                        "refseq {}: [{start}..{end}) past end ({} bases)",
+                        self.seq_id,
+                        all.len()
+                    )));
+                }
+                out.extend_from_slice(&all[start..end]);
+                Ok(())
+            }
+            RefSeqBases::Columns {
+                read,
+                altread,
+                decoded,
+                init_lock,
+            } => {
+                let flat = match decoded.get() {
+                    Some(d) => d,
+                    None => {
+                        let _guard = init_lock.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(d) = decoded.get() {
+                            d
+                        } else {
+                            let built = Self::materialize_columns(
+                                read,
+                                altread.as_ref(),
+                                self.first_row,
+                                self.row_count,
+                                self.max_seq_len,
+                            )?;
+                            let _ = decoded.set(built);
+                            decoded.get().expect("OnceLock just initialized")
+                        }
+                    }
+                };
+                let msl = u64::from(self.max_seq_len);
+                let start_out = out.len();
+                out.reserve(len);
+                while out.len() - start_out < len {
+                    let idx = (pos / msl) as usize;
+                    if idx >= flat.chunk_len.len() {
+                        if self.circular {
+                            pos = 0;
+                            continue;
+                        }
+                        return Err(Error::Format(format!(
+                            "refseq {}: position {pos} past end ({} bases)",
+                            self.seq_id, self.total_seq_len
+                        )));
+                    }
+                    let offset = (pos % msl) as usize;
+                    let row_len = flat.chunk_len[idx] as usize;
+                    if offset >= row_len {
+                        return Err(Error::Format(format!(
+                            "refseq {}: offset {offset} past chunk {} ({row_len} bases)",
+                            self.seq_id,
+                            self.first_row + idx as i64,
+                        )));
+                    }
+                    let take = (len - (out.len() - start_out)).min(row_len - offset);
+                    let base = out.len();
+                    let b0 = flat.chunk_byte_start[idx] as usize;
+                    let n_bytes = row_len.div_ceil(4);
+                    unpack_2na_slice_to_4na(&flat.packed_2na[b0..b0 + n_bytes], offset, take, out);
+
+                    if !flat.alt_masks.is_empty()
+                        && let Some(mask) = flat.alt_masks.get(&(idx as u32))
+                    {
+                        let mask_start = row_len.saturating_sub(mask.len());
+                        for (i, &m) in mask.iter().enumerate() {
+                            if m == 0 {
+                                continue;
+                            }
+                            let abs = mask_start + i;
+                            if abs < offset || abs >= offset + take {
+                                continue;
+                            }
+                            if let Some(slot) = out.get_mut(base + (abs - offset)) {
+                                *slot = m & 0x0F;
+                            }
+                        }
+                    }
+                    pos += take as u64;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Per-worker view over a shared [`RefSeqStore`].
-///
-/// Holds the single-slot decoded-blob caches that make row reads cheap;
-/// those use `RefCell`, so each rayon worker needs its own. Construction
-/// is a map walk — no file opens, no mmap, no decode.
 pub struct RefSeqReaders {
     store: Arc<RefSeqStore>,
-    cols: HashMap<String, (CachedColumn, Option<CachedColumn>)>,
 }
 
 impl RefSeqReaders {
     pub fn new(store: &Arc<RefSeqStore>) -> Self {
-        let mut cols = HashMap::with_capacity(store.objects.len());
-        for (seq_id, obj) in &store.objects {
-            // Inline objects need no per-worker state — their bases are a
-            // shared, already-decoded buffer.
-            if let RefSeqBases::Columns { read, altread } = &obj.bases {
-                cols.insert(
-                    seq_id.clone(),
-                    (
-                        CachedColumn::from_shared(read.clone(), ColumnKind::TwoNa)
-                            .labelled(ColLabel::RefSeqRead),
-                        altread.as_ref().map(|c| {
-                            CachedColumn::from_shared(c.clone(), ColumnKind::Zip)
-                                .labelled(ColLabel::RefSeqAltread)
-                        }),
-                    ),
-                );
-            }
-        }
         Self {
             store: store.clone(),
-            cols,
         }
+    }
+
+    pub fn get_object(&self, seq_id: &str) -> Option<Arc<RefSeqObject>> {
+        self.store.get(seq_id).cloned()
     }
 
     /// Is this reference circular? See [`RefSeqStore::is_circular`].
@@ -453,108 +598,26 @@ impl RefSeqReaders {
     /// `len` reference bases as 4na-bin bytes, starting at 0-based
     /// position `pos` within `seq_id`.
     pub fn bases_at(&self, seq_id: &str, pos: u64, len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        self.bases_at_into(seq_id, pos, len, &mut out, &mut Vec::new())?;
+        Ok(out)
+    }
+
+    /// Append `len` reference bases as 4na-bin bytes into `out`.
+    pub fn bases_at_into(
+        &self,
+        seq_id: &str,
+        pos: u64,
+        len: usize,
+        out: &mut Vec<u8>,
+        _alt_scratch: &mut Vec<u8>,
+    ) -> Result<()> {
         let obj = self
             .store
             .get(seq_id)
             .ok_or_else(|| Error::Format(format!("refseq {seq_id}: not materialised")))?;
-
-        let mut pos = if obj.circular && obj.total_seq_len > 0 {
-            pos % obj.total_seq_len
-        } else {
-            pos
-        };
-
-        // Inline objects are one contiguous buffer — no chunk walk needed.
-        if let RefSeqBases::Inline(all) = &obj.bases {
-            let start = pos as usize;
-            let end = start + len;
-            if end > all.len() {
-                return Err(Error::Format(format!(
-                    "refseq {}: [{start}..{end}) past end ({} bases)",
-                    obj.seq_id,
-                    all.len()
-                )));
-            }
-            return Ok(all[start..end].to_vec());
-        }
-
-        let (read, altread) = self
-            .cols
-            .get(seq_id)
-            .ok_or_else(|| Error::Format(format!("refseq {seq_id}: no reader")))?;
-        let msl = u64::from(obj.max_seq_len);
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let row = obj.first_row + (pos / msl) as i64;
-            if row >= obj.first_row + obj.row_count as i64 {
-                if obj.circular {
-                    pos = 0;
-                    continue;
-                }
-                return Err(Error::Format(format!(
-                    "refseq {}: position {pos} past end ({} bases)",
-                    obj.seq_id, obj.total_seq_len
-                )));
-            }
-            let offset = (pos % msl) as usize;
-            let row_len = read.two_na_row_len(row)?;
-            if offset >= row_len {
-                return Err(Error::Format(format!(
-                    "refseq {}: offset {offset} past chunk {row} ({row_len} bases)",
-                    obj.seq_id,
-                )));
-            }
-            let take = (len - out.len()).min(row_len - offset);
-            chunk_bases_into(&mut out, read, altread.as_ref(), row, offset, take, row_len)?;
-            pos += take as u64;
-        }
-        Ok(out)
+        obj.bases_at_into(pos, len, out)
     }
-}
-
-/// Append `take` bases from chunk `row`, starting `offset` into it: 2na
-/// `READ` overlaid with the left-trimmed, right-aligned 4na `ALTREAD` mask.
-/// Where ALTREAD is non-zero it wins — that is how Ns and other ambiguity
-/// codes survive a 2na store.
-///
-/// Windowed rather than whole-row: a refseq chunk is `MAX_SEQ_LEN` (5,000)
-/// bases and an alignment usually wants ~100 of them, so unpacking the
-/// whole chunk per alignment dominated the decode.
-fn chunk_bases_into(
-    out: &mut Vec<u8>,
-    read: &CachedColumn,
-    altread: Option<&CachedColumn>,
-    row: i64,
-    offset: usize,
-    take: usize,
-    row_len: usize,
-) -> Result<()> {
-    let base = out.len();
-    out.extend_from_slice(&read.read_2na_range(row, offset, take)?);
-
-    let Some(alt) = altread else {
-        return Ok(());
-    };
-    let mask = alt.read_byte_row(row)?;
-    if mask.is_empty() {
-        return Ok(());
-    }
-    // `trim<ALIGN_LEFT, 0>` drops leading zeros, so the stored mask covers
-    // the *last* `mask.len()` bases of the row. Map those onto our window.
-    let mask_start = row_len.saturating_sub(mask.len());
-    for (i, &m) in mask.iter().enumerate() {
-        if m == 0 {
-            continue;
-        }
-        let abs = mask_start + i;
-        if abs < offset || abs >= offset + take {
-            continue;
-        }
-        if let Some(slot) = out.get_mut(base + (abs - offset)) {
-            *slot = m & 0x0F;
-        }
-    }
-    Ok(())
 }
 
 /// Path a refseq object is cached at within `dir`.

@@ -15,7 +15,7 @@ use crate::kdb::ColumnReader;
 
 /// Blobs kept per PRIMARY_ALIGNMENT column: a spot's mates resolve to
 /// alignment ids that can sit in different blobs.
-const PA_SLOTS: usize = 4;
+const PA_SLOTS: usize = 16;
 
 /// All per-row fields sracha needs to reconstruct an aligned read.
 ///
@@ -42,43 +42,52 @@ pub struct AlignmentRow {
     pub ref_offset: Vec<i32>,
 }
 
+/// Reusable per-worker buffers for [`AlignmentCursor::read_row_into`].
+#[derive(Debug, Default)]
+pub struct AlignmentRowScratch {
+    pub global_ref_start: u64,
+    pub has_mismatch: Vec<u8>,
+    pub has_ref_offset: Vec<u8>,
+    pub mismatch: Vec<u8>,
+    pub ref_offset: Vec<i32>,
+}
+
+impl AlignmentRowScratch {
+    #[inline]
+    pub fn ref_span(&self) -> u32 {
+        compute_ref_span(&self.has_mismatch, &self.has_ref_offset, &self.ref_offset)
+    }
+}
+
+fn compute_ref_span(has_mismatch: &[u8], has_ref_offset: &[u8], ref_offset: &[i32]) -> u32 {
+    let mut rri: i64 = 0;
+    let mut bi: i64 = 0;
+    let mut oi = 0usize;
+    let mut needed: i64 = 0;
+    // Fast path: most alignments have no indels/clips at all.
+    if ref_offset.is_empty() {
+        return has_mismatch.len() as u32;
+    }
+    for di in 0..has_mismatch.len() {
+        if has_ref_offset.get(di).copied().unwrap_or(0) != 0
+            && bi >= 0
+            && let Some(&off) = ref_offset.get(oi)
+        {
+            bi = i64::from(off);
+            rri += bi;
+            oi += 1;
+        }
+        needed = needed.max(rri + 1);
+        rri += 1;
+        bi += 1;
+    }
+    needed.max(0) as u32
+}
+
 impl AlignmentRow {
     /// How many reference bases the restore actually walks.
-    ///
-    /// Not the stored `REF_LEN`. The align schema feeds
-    /// `align_restore_read` a projection sized by `out_ref_len_internal`
-    /// (`align.vschema:510`), which `REF_LEN` only falls back to — so on
-    /// clipped archives the stored value is short.
-    ///
-    /// This is the running *peak* of the reference cursor, not the closing
-    /// sum. `NCBI:align:get_ref_len #2` (`cigar.c:1976`) uses the sum,
-    /// which is right whenever the cursor never reaches further than it
-    /// ends up; version 1 keeps the peak for exactly the case where it
-    /// does (`cigar.c:1925-1940`), and a deletion followed by an insertion
-    /// is that case — the cursor touches `read_len + 1` while the offsets
-    /// sum to `read_len - 1`. Over-estimating only fetches a few unused
-    /// bases; under-estimating fails the decode.
     pub fn ref_span(&self) -> u32 {
-        // Mirrors `align_restore_read`'s cursor exactly, back-up guard and
-        // all, and takes the high-water mark of the index it reads.
-        let mut rri: i64 = 0;
-        let mut bi: i64 = 0;
-        let mut oi = 0usize;
-        let mut needed: i64 = 0;
-        for di in 0..self.has_mismatch.len() {
-            if self.has_ref_offset.get(di).copied().unwrap_or(0) != 0
-                && bi >= 0
-                && let Some(&off) = self.ref_offset.get(oi)
-            {
-                bi = i64::from(off);
-                rri += bi;
-                oi += 1;
-            }
-            needed = needed.max(rri + 1);
-            rri += 1;
-            bi += 1;
-        }
-        needed.max(0) as u32
+        compute_ref_span(&self.has_mismatch, &self.has_ref_offset, &self.ref_offset)
     }
 }
 
@@ -191,23 +200,54 @@ impl AlignmentCursor {
     /// rows within the same blob amortise the decode over thousands of
     /// reads rather than re-running deflate / irzip per row.
     pub fn read_row(&self, row_id: i64) -> Result<AlignmentRow> {
-        // REF_LEN is deliberately not read: the restore sizes its
-        // reference projection from `AlignmentRow::ref_span` instead, so
-        // reading the stored column would be a sixth random column read
-        // per alignment for a value nothing consumes.
-        let global_ref_start = self.global_ref_start.read_scalar_i64(row_id)? as u64;
-        let has_mismatch = self.has_mismatch.read_bool_row(row_id)?;
-        let has_ref_offset = self.has_ref_offset.read_bool_row(row_id)?;
-        let mismatch = self.mismatch.read_byte_row(row_id)?;
-        let ref_offset = self.ref_offset.read_i32_row(row_id)?;
-
+        let mut sc = AlignmentRowScratch::default();
+        self.read_row_into(row_id, &mut sc)?;
         Ok(AlignmentRow {
-            global_ref_start,
-            has_mismatch,
-            has_ref_offset,
-            mismatch,
-            ref_offset,
+            global_ref_start: sc.global_ref_start,
+            has_mismatch: sc.has_mismatch,
+            has_ref_offset: sc.has_ref_offset,
+            mismatch: sc.mismatch,
+            ref_offset: sc.ref_offset,
         })
+    }
+
+    /// [`read_row`](Self::read_row) into reusable per-worker buffers, avoiding
+    /// per-read heap allocations on the hot path.
+    pub fn read_row_into(&self, row_id: i64, sc: &mut AlignmentRowScratch) -> Result<()> {
+        sc.global_ref_start = self.global_ref_start.read_scalar_i64(row_id)? as u64;
+        self.has_mismatch
+            .read_bool_row_into(row_id, &mut sc.has_mismatch)?;
+        self.has_ref_offset
+            .read_bool_row_into(row_id, &mut sc.has_ref_offset)?;
+        self.mismatch.read_byte_row_into(row_id, &mut sc.mismatch)?;
+        self.ref_offset
+            .read_i32_row_into(row_id, &mut sc.ref_offset)?;
+        Ok(())
+    }
+
+    /// Fast variant of [`read_row_into`](Self::read_row_into) for batch cSRA
+    /// decode: reads `MISMATCH` and `REF_OFFSET` first and skips unpacking the
+    /// bit-packed `HAS_MISMATCH` / `HAS_REF_OFFSET` columns whenever the
+    /// corresponding payload is empty (since any `1` flag would require at
+    /// least one entry in that payload).
+    pub fn read_row_lazy_into(&self, row_id: i64, sc: &mut AlignmentRowScratch) -> Result<()> {
+        sc.global_ref_start = self.global_ref_start.read_scalar_i64(row_id)? as u64;
+        self.mismatch.read_byte_row_into(row_id, &mut sc.mismatch)?;
+        self.ref_offset
+            .read_i32_row_into(row_id, &mut sc.ref_offset)?;
+        if sc.mismatch.is_empty() {
+            sc.has_mismatch.clear();
+        } else {
+            self.has_mismatch
+                .read_bool_row_into(row_id, &mut sc.has_mismatch)?;
+        }
+        if sc.ref_offset.is_empty() {
+            sc.has_ref_offset.clear();
+        } else {
+            self.has_ref_offset
+                .read_bool_row_into(row_id, &mut sc.has_ref_offset)?;
+        }
+        Ok(())
     }
 }
 

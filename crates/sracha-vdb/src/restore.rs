@@ -66,6 +66,29 @@ pub fn align_restore_read(
     ref_offset: &[i32],
     read_len: usize,
 ) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; read_len];
+    align_restore_read_into(
+        ref_read,
+        has_mismatch,
+        mismatch,
+        has_ref_offset,
+        ref_offset,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// [`align_restore_read`] writing directly into a pre-sized `out` slice
+/// (length `read_len`), avoiding per-read heap allocation.
+pub fn align_restore_read_into(
+    ref_read: &[u8],
+    has_mismatch: &[u8],
+    mismatch: &[u8],
+    has_ref_offset: &[u8],
+    ref_offset: &[i32],
+    out: &mut [u8],
+) -> Result<()> {
+    let read_len = out.len();
     if has_mismatch.len() != read_len || has_ref_offset.len() != read_len {
         return Err(Error::Format(format!(
             "align_restore_read: length mismatch — read_len={read_len}, \
@@ -74,25 +97,13 @@ pub fn align_restore_read(
             has_ref_offset.len(),
         )));
     }
-    let mut out = vec![0u8; read_len];
     let mut mmi = 0usize; // mismatch read cursor
     let mut roi = 0usize; // ref_offset read cursor
     let mut rri: i64 = 0; // reference read cursor (signed — ref_offset may rewind)
-    // Last applied ref_offset, advanced once per output base. It only goes
-    // negative on a BAM `B` (back-up) operation, and while it is negative
-    // the pending has_ref_offset flags belong to that same back-up and must
-    // not each consume another offset — see the `bi >= 0` guard in
-    // ncbi-vdb/libs/axf/align-restore-read.c:101. Without this, archives
-    // carrying B operations over-advance `rri` and walk off the reference.
     let mut bi: i64 = 0;
 
     let mut di = 0usize;
     while di < read_len {
-        // Fast path: mismatches and indels are rare, so most bases are a
-        // straight copy from the reference. When the next eight flags are
-        // all clear (and the reference covers them), copy eight at once;
-        // nothing is consumed from `mismatch` / `ref_offset` there, and
-        // `bi` just advances one per base.
         if di + 8 <= read_len && rri >= 0 {
             let r = rri as usize;
             let flags = u64::from_ne_bytes(has_mismatch[di..di + 8].try_into().unwrap())
@@ -141,7 +152,7 @@ pub fn align_restore_read(
         bi += 1;
         di += 1;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Reverse-complement a 4na-bin read in place.

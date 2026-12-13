@@ -912,7 +912,8 @@ fn filter_spans(
         let end = offset + rlen;
 
         // Bounds check: if the read extends past our data, skip it.
-        if end > seq_len || end > qual_len {
+        // FASTA output ignores quality bytes, so empty quality is valid there.
+        if end > seq_len || (!config.fasta && end > qual_len) {
             break;
         }
 
@@ -1066,7 +1067,11 @@ pub fn append_spot(out: &mut SlotBufs, spot: &SpotParts<'_>, run_name: &str, con
                 linkage_group: spot.linkage_group,
                 spot_group: b"",
                 sequence: &spot.sequence[range.clone()],
-                quality: &spot.quality[range],
+                quality: if config.fasta {
+                    &[]
+                } else {
+                    &spot.quality[range]
+                },
             },
             None,
         );

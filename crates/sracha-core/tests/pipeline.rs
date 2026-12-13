@@ -1875,6 +1875,7 @@ fn srr30022414_linkage_group_rows_1_and_2() {
             .unwrap()
             .map(std::sync::Arc::new),
         linkage_group: true,
+        ..Default::default()
     };
     let csra = CsraCursor::open_with_shared(&mut archive, &path, None, Some(&shared)).unwrap();
     assert_eq!(

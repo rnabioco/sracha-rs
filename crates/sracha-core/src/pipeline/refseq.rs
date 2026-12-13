@@ -104,13 +104,27 @@ pub async fn prepare_external_refseqs(
     let cache = refseq_cache_dir(config.refseq_cache_dir.as_deref())?;
     std::fs::create_dir_all(&cache).map_err(Error::Io)?;
 
+    // Check the local cache first so fully-cached runs need zero network
+    // roundtrips and work cleanly offline.
+    let mut offline: Vec<(String, PathBuf)> = Vec::new();
+    let mut accessions: Vec<String> = Vec::new();
+    for need in &needs {
+        if let Some(path) = cached_path_for(&cache, &need.seq_id) {
+            offline.push((need.seq_id.clone(), path));
+        } else {
+            accessions.push(need.seq_id.clone());
+        }
+    }
+    if accessions.is_empty() {
+        return Ok(offline);
+    }
+
     let client = SdlClient::with_client(
         config
             .http_client
             .clone()
             .unwrap_or_else(crate::http::default_client),
     );
-    let accessions: Vec<String> = needs.iter().map(|n| n.seq_id.clone()).collect();
     // Use the raw batched call, not `resolve_many`: refseq accessions have
     // no EUtils RunInfo, and the completeness-aware retry loop would burn
     // its whole backoff schedule waiting for metadata that never arrives.
@@ -144,7 +158,6 @@ pub async fn prepare_external_refseqs(
 
     // A cached copy is as good as a resolvable one — stay usable offline.
     // A WGS contig is found through the sidecar naming its container.
-    let mut offline: Vec<(String, PathBuf)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     for acc in unresolved {
         match cached_path_for(&cache, &acc) {
@@ -215,7 +228,7 @@ fn record_wgs_container(cache: &Path, acc: &str, container: &str) {
 /// WGS sidecar.
 fn cached_path_for(cache: &Path, acc: &str) -> Option<PathBuf> {
     let direct = cache.join(acc);
-    if direct.exists() {
+    if is_cached(&direct, 0) {
         return Some(direct);
     }
     let container = std::fs::read_to_string(wgs_sidecar(cache, acc)).ok()?;
