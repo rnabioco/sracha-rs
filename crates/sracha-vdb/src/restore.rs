@@ -155,6 +155,58 @@ pub fn align_restore_read_into(
     Ok(())
 }
 
+/// Ungapped specialisation of [`align_restore_read_into`]: no `REF_OFFSET`
+/// entries, so base `i` of the read is reference base `i` unless
+/// `has_mismatch[i]` replaces it from `mismatch`.
+///
+/// `ref_read` may be shorter than `out` (a read overhanging the end of a
+/// linear reference); that is only an error when a base past the end of
+/// `ref_read` is *not* supplied by `mismatch`, matching the general path.
+/// `has_mismatch` may be empty when `mismatch` is empty.
+pub fn align_restore_ungapped_into(
+    ref_read: &[u8],
+    has_mismatch: &[u8],
+    mismatch: &[u8],
+    out: &mut [u8],
+) -> Result<()> {
+    let n = out.len();
+    let avail = ref_read.len().min(n);
+    out[..avail].copy_from_slice(&ref_read[..avail]);
+    if mismatch.is_empty() {
+        if avail < n {
+            return Err(Error::Format(format!(
+                "align_restore_read: ref cursor {avail} outside ref_read ({})",
+                ref_read.len()
+            )));
+        }
+        return Ok(());
+    }
+    if has_mismatch.len() != n {
+        return Err(Error::Format(format!(
+            "align_restore_read: length mismatch — read_len={n}, has_mismatch.len={}",
+            has_mismatch.len()
+        )));
+    }
+    let mut mmi = 0usize;
+    for (di, &flag) in has_mismatch.iter().enumerate() {
+        if flag != 0 {
+            out[di] = *mismatch.get(mmi).ok_or_else(|| {
+                Error::Format(format!(
+                    "align_restore_read: mismatch cursor {mmi} past array of {}",
+                    mismatch.len()
+                ))
+            })?;
+            mmi += 1;
+        } else if di >= avail {
+            return Err(Error::Format(format!(
+                "align_restore_read: ref cursor {di} outside ref_read ({})",
+                ref_read.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Reverse-complement a 4na-bin read in place.
 pub fn reverse_complement_4na(bases: &mut [u8]) {
     bases.reverse();
@@ -351,6 +403,51 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             self.0 >> 33
         }
+    }
+
+    #[test]
+    fn ungapped_matches_general_path_including_short_refs() {
+        let mut rng = Lcg(0xa11e);
+        let (mut oks, mut errs) = (0, 0);
+        for case in 0..4000 {
+            let read_len = (rng.next() % 60) as usize + 1;
+            // Reference shorter than, equal to, or longer than the read.
+            let ref_len = (read_len + (rng.next() % 9) as usize).saturating_sub(4);
+            let ref_read: Vec<u8> = (0..ref_len).map(|_| 1u8 << (rng.next() % 4)).collect();
+            let p_mm = [0, 5, 60][(case % 3) as usize];
+            let flags: Vec<u8> = (0..read_len)
+                .map(|_| u8::from(rng.next() % 100 < p_mm))
+                .collect();
+            let n_mm = flags.iter().filter(|&&b| b != 0).count();
+            let mismatch: Vec<u8> = (0..n_mm).map(|_| 1u8 << (rng.next() % 4)).collect();
+            let zeros = vec![0u8; read_len];
+            let general = align_restore_read(&ref_read, &flags, &mismatch, &zeros, &[], read_len);
+            // The batch path passes an empty `has_mismatch` when there are
+            // no mismatches at all.
+            let hm: &[u8] = if mismatch.is_empty() { &[] } else { &flags };
+            let mut fast = vec![0u8; read_len];
+            let fast_res = align_restore_ungapped_into(&ref_read, hm, &mismatch, &mut fast);
+            match (general, fast_res) {
+                (Ok(g), Ok(())) => {
+                    assert_eq!(g, fast, "case {case}");
+                    oks += 1;
+                }
+                (Err(_), Err(_)) => errs += 1,
+                (g, f) => panic!("case {case}: general={g:?} ungapped={f:?}"),
+            }
+        }
+        assert!(oks > 0 && errs > 0, "test must exercise both outcomes");
+    }
+
+    #[test]
+    fn ungapped_overhang_covered_by_mismatches_succeeds() {
+        // Read of 4 over a 2-base reference; bases 2 and 3 are mismatches.
+        let mut out = [0u8; 4];
+        align_restore_ungapped_into(&[1, 2], &[0, 0, 1, 1], &[4, 8], &mut out).unwrap();
+        assert_eq!(out, [1, 2, 4, 8]);
+        // Same overhang with base 3 taken from the (absent) reference fails.
+        let mut out = [0u8; 4];
+        assert!(align_restore_ungapped_into(&[1, 2], &[0, 0, 1, 0], &[4], &mut out).is_err());
     }
 
     #[test]

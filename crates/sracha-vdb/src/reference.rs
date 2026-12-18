@@ -217,13 +217,7 @@ impl ReferenceCursor {
             }
             let available = chunk_len - offset_in_chunk;
             let take = remaining.min(available);
-            self.chunk_bases_into(
-                out,
-                chunk_row,
-                chunk_len,
-                offset_in_chunk,
-                take,
-            )?;
+            self.chunk_bases_into(out, chunk_row, chunk_len, offset_in_chunk, take)?;
             remaining -= take;
             offset_in_chunk = 0;
             if remaining > 0 {
@@ -289,12 +283,7 @@ impl ReferenceCursor {
             )
         })?;
         let seq_id = self.layout.seq_id(chunk_row, self.first_row)?;
-        external.bases_at_into(
-            seq_id,
-            seq_start - 1 + offset as u64,
-            take,
-            out,
-        )
+        external.bases_at_into(seq_id, seq_start - 1 + offset as u64, take, out)
     }
 
     /// Is the reference at `row` circular? Only external refseq objects

@@ -22,7 +22,7 @@ use crate::reference::ReferenceLayout;
 use crate::refseq::RefSeqStore;
 use crate::restore::{
     SRA_READ_TYPE_FORWARD, SRA_READ_TYPE_REVERSE, align_restore_read, align_restore_read_into,
-    reverse_complement_4na, seq_restore_read_into,
+    align_restore_ungapped_into, reverse_complement_4na, seq_restore_read_into,
 };
 
 /// Given a `.sra` path, return the canonical `.sra.vdbcache` sibling path
@@ -853,37 +853,12 @@ impl CsraCursor {
                     expected_len as u32,
                     &mut batch.ref_scratch,
                 )?;
-                if batch.ref_scratch.len() < expected_len {
-                    return Err(Error::Format(format!(
-                        "align_restore_read: ref_read ({}) shorter than ungapped read ({expected_len})",
-                        batch.ref_scratch.len()
-                    )));
-                }
-                dst_slice.copy_from_slice(&batch.ref_scratch[..expected_len]);
-                if !batch.pa_scratch.mismatch.is_empty() {
-                    if batch.pa_scratch.has_mismatch.len() != expected_len {
-                        return Err(Error::Format(format!(
-                            "seq_restore_read: alignment {} returned {} bases, expected {}",
-                            task.align_id,
-                            batch.pa_scratch.has_mismatch.len(),
-                            expected_len
-                        )));
-                    }
-                    let mut mmi = 0usize;
-                    let mm = &batch.pa_scratch.mismatch;
-                    for (di, &flag) in batch.pa_scratch.has_mismatch.iter().enumerate() {
-                        if flag != 0 {
-                            let m = *mm.get(mmi).ok_or_else(|| {
-                                Error::Format(format!(
-                                    "align_restore_read: mismatch cursor {mmi} past array of {}",
-                                    mm.len()
-                                ))
-                            })?;
-                            dst_slice[di] = m;
-                            mmi += 1;
-                        }
-                    }
-                }
+                align_restore_ungapped_into(
+                    &batch.ref_scratch,
+                    &batch.pa_scratch.has_mismatch,
+                    &batch.pa_scratch.mismatch,
+                    dst_slice,
+                )?;
             } else {
                 // Gapped / clipped path: ensure both flag arrays have length expected_len.
                 if batch.pa_scratch.has_ref_offset.len() != expected_len {
