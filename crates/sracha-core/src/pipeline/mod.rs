@@ -1784,12 +1784,8 @@ fn run_fastq_csra(
         }
 
         let mut out = SlotBufs::default();
-        let mut linkage_group: Vec<u8> = Vec::new();
         let mut itoa_buf = itoa::Buffer::new();
         for sp in &batch.spots {
-            if shared.linkage_group {
-                linkage_group = csra.linkage_group(sp.row_id)?;
-            }
             let seq = &batch.bases[sp.base_start..sp.base_start + sp.base_len];
             let qual: &[u8] = if config.fasta {
                 &[]
@@ -1811,7 +1807,7 @@ fn run_fastq_csra(
                 &mut out,
                 &SpotParts {
                     name: itoa_buf.format(sp.row_id).as_bytes(),
-                    linkage_group: &linkage_group,
+                    linkage_group: &batch.linkage[sp.lg_start..sp.lg_start + sp.lg_len],
                     sequence: seq,
                     quality: qual,
                     read_lengths: rlens,

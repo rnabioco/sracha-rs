@@ -195,6 +195,18 @@ impl AlignmentCursor {
         }
     }
 
+    /// [`read_linkage_group`](Self::read_linkage_group) into a caller-owned
+    /// buffer (cleared first), avoiding a per-read allocation.
+    pub fn read_linkage_group_into(&self, row_id: i64, out: &mut Vec<u8>) -> Result<()> {
+        match &self.linkage_group {
+            Some(c) => c.read_byte_row_into(row_id, out),
+            None => {
+                out.clear();
+                Ok(())
+            }
+        }
+    }
+
     /// Read one alignment row end-to-end: all six columns' values for
     /// `row_id`. Blobs stay cached per-column across calls, so sequential
     /// rows within the same blob amortise the decode over thousands of

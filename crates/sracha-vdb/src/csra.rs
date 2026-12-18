@@ -248,6 +248,9 @@ pub struct CsraCursor {
     /// (their `PRIMARY_ALIGNMENT.LINKAGE_GROUP` row does not exist). Only
     /// opened when requested via [`CsraShared::linkage_group`].
     cmp_linkage_group: Option<CachedColumn>,
+    /// Linkage groups were requested via [`CsraShared::linkage_group`];
+    /// batch decode then fills [`SpotBatch::linkage`].
+    want_linkage_group: bool,
 
     alignment: AlignmentCursor,
     reference: ReferenceCursor,
@@ -305,6 +308,20 @@ pub struct BatchSpotMeta {
     pub qual_len: usize,
     pub read_start: usize,
     pub read_count: usize,
+    /// Range of this spot's linkage group in [`SpotBatch::linkage`] (empty
+    /// unless the cursor was opened with [`CsraShared::linkage_group`]).
+    pub lg_start: usize,
+    pub lg_len: usize,
+}
+
+/// Best linkage-group candidate seen so far for one spot while pass 2 walks
+/// aligned reads in `align_id` order: the non-empty value from the earliest
+/// read (lowest `read_idx`) wins, as in [`CsraCursor::linkage_group`].
+#[derive(Debug, Clone, Copy)]
+struct LgCandidate {
+    read_idx: u32,
+    start: usize,
+    len: usize,
 }
 
 /// One deferred aligned read within a [`SpotBatch`], sorted by `align_id`
@@ -316,6 +333,8 @@ struct AlignedReadTask {
     dst_off: usize,
     len: u32,
     reverse: bool,
+    spot_idx: u32,
+    read_idx: u32,
 }
 
 /// Reusable per-worker batch buffers for [`CsraCursor::read_spots_batch_into`].
@@ -334,7 +353,13 @@ pub struct SpotBatch {
     /// Per-read `READ_FILTER` values, laid out like `read_types`; empty
     /// unless `CsraShared::read_filter` is set and the column exists.
     pub read_filter: Vec<u8>,
+    /// Per-spot linkage groups concatenated across the batch, addressed by
+    /// [`BatchSpotMeta::lg_start`] / `lg_len`. Empty unless requested.
+    pub linkage: Vec<u8>,
     // Internal scratch reused across batches.
+    lg_cands: Vec<u8>,
+    lg_best: Vec<Option<LgCandidate>>,
+    lg_scratch: Vec<u8>,
     tasks: Vec<AlignedReadTask>,
     align_ids: Vec<i64>,
     spot_read_lens: Vec<u32>,
@@ -532,6 +557,7 @@ impl CsraCursor {
             quality: quality
                 .map(|c| CachedColumn::new(c, ColumnKind::Zip).labelled(ColLabel::SeqQuality)),
             cmp_linkage_group: cmp_linkage_group.map(|c| CachedColumn::new(c, ColumnKind::Zip)),
+            want_linkage_group: want_lg,
             alignment,
             reference,
             row_count,
@@ -730,6 +756,9 @@ impl CsraCursor {
         batch.read_types.clear();
         batch.read_filter.clear();
         batch.tasks.clear();
+        batch.linkage.clear();
+        batch.lg_cands.clear();
+        batch.lg_best.clear();
 
         let n_spots = end.saturating_sub(start) as usize;
         batch.spots.reserve(n_spots);
@@ -808,6 +837,8 @@ impl CsraCursor {
                         dst_off: dst,
                         len: len as u32,
                         reverse,
+                        spot_idx: batch.spots.len() as u32,
+                        read_idx: i as u32,
                     });
                 } else {
                     let cmp_end = cmp_cursor + len;
@@ -832,7 +863,12 @@ impl CsraCursor {
                 qual_len,
                 read_start,
                 read_count: num_reads,
+                lg_start: 0,
+                lg_len: 0,
             });
+            if self.want_linkage_group {
+                batch.lg_best.push(None);
+            }
         }
 
         // Pass 2: sort aligned reads by alignment_id so PRIMARY_ALIGNMENT and
@@ -897,8 +933,49 @@ impl CsraCursor {
             if task.reverse {
                 reverse_complement_4na(dst_slice);
             }
+
+            // Linkage group rides along in the sorted PRIMARY_ALIGNMENT
+            // scan instead of a second random pass per spot.
+            if self.want_linkage_group {
+                self.alignment
+                    .read_linkage_group_into(task.align_id, &mut batch.lg_scratch)?;
+                if !batch.lg_scratch.is_empty() {
+                    let slot = &mut batch.lg_best[task.spot_idx as usize];
+                    if slot.is_none_or(|c| task.read_idx < c.read_idx) {
+                        *slot = Some(LgCandidate {
+                            read_idx: task.read_idx,
+                            start: batch.lg_cands.len(),
+                            len: batch.lg_scratch.len(),
+                        });
+                        batch.lg_cands.extend_from_slice(&batch.lg_scratch);
+                    }
+                }
+            }
         }
 
+        if self.want_linkage_group {
+            self.finish_linkage_groups(batch)?;
+        }
+
+        Ok(())
+    }
+
+    /// Assemble [`SpotBatch::linkage`] in spot order: the winning aligned
+    /// read's value, else the spot's own `CMP_LINKAGE_GROUP` (a sequential
+    /// SEQUENCE read).
+    fn finish_linkage_groups(&self, batch: &mut SpotBatch) -> Result<()> {
+        for (idx, sp) in batch.spots.iter_mut().enumerate() {
+            sp.lg_start = batch.linkage.len();
+            if let Some(c) = batch.lg_best[idx] {
+                batch
+                    .linkage
+                    .extend_from_slice(&batch.lg_cands[c.start..c.start + c.len]);
+            } else if let Some(col) = &self.cmp_linkage_group {
+                col.read_byte_row_into(sp.row_id, &mut batch.lg_scratch)?;
+                batch.linkage.extend_from_slice(&batch.lg_scratch);
+            }
+            sp.lg_len = batch.linkage.len() - sp.lg_start;
+        }
         Ok(())
     }
 }
