@@ -1581,7 +1581,7 @@ fn run_fastq_csra(
     vdbcache_path: Option<&std::path::Path>,
 ) -> Result<FastqStats> {
     use crate::fastq::{FastqConfig, OutputSlot, SlotBufs, SpotParts};
-    use crate::vdb::csra::{CsraCursor, SpotScratch};
+    use crate::vdb::csra::{CsraCursor, SpotBatch};
     use crate::vdb::kar::KarArchive;
     use crate::vdb::restore::fourna_to_ascii_in_place;
 
@@ -1611,6 +1611,8 @@ fn run_fastq_csra(
             .into_iter()
             .flatten()
             .any(|t| t.uses_linkage_group()),
+        // Skip decompressing SEQUENCE.QUALITY entirely for FASTA output.
+        skip_quality: config.fasta,
     };
     // Open the vdbcache sidecar when present. Each decode worker opens
     // its own copy below (mmap/file handles are not Send across rayon
@@ -1686,16 +1688,16 @@ fn run_fastq_csra(
     drop(csra);
     drop(archive);
 
-    // Chunk size picked to (a) amortise per-chunk cursor-open overhead
-    // (each chunk re-mmaps the SEQUENCE / PRIMARY_ALIGNMENT / REFERENCE
-    // columns), and (b) give rayon enough work items that all threads
-    // stay busy — roughly 8 chunks per thread so stragglers in one
-    // thread don't pile up.
+    // Chunk size picked to (a) give batch-sorted PRIMARY_ALIGNMENT / RefSeq
+    // lookups enough reads per chunk (~65k reads at 32k spots) that each
+    // alignment and reference blob is decoded once rather than randomly
+    // thrashed, while (b) keeping memory bounded (~15 MB/worker) and giving
+    // rayon enough chunks to load-balance across all threads.
     let num_threads = config.threads.max(1);
     let chunk_size: u64 = {
         let target_chunks = (num_threads as u64) * 8;
         let raw = total_spots.div_ceil(target_chunks.max(1));
-        raw.clamp(32, 1024)
+        raw.clamp(32, 65_536)
     };
     let mut spots_read = 0u64;
     let mut reads_written = 0u64;
@@ -1735,80 +1737,90 @@ fn run_fastq_csra(
     // page faults of workers that already started), which cost seconds of
     // system time at startup.
     let cursor_open_lock = std::sync::Mutex::new(());
-    let decode_chunk =
-        |cursor_slot: &mut Option<CsraCursor>, start: i64, end: i64| -> Result<Vec<SlotChunk>> {
-            if cursor_slot.is_none() {
-                let _open = cursor_open_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let file = std::fs::File::open(sra_path)?;
-                let mut archive = KarArchive::open(std::io::BufReader::new(file))?;
-                let mut cache_archive = match vdbcache_path {
-                    Some(p) => Some(KarArchive::open(std::io::BufReader::new(
-                        std::fs::File::open(p)?,
-                    ))?),
-                    None => None,
+    let decode_chunk = |worker_state: &mut (Option<CsraCursor>, SpotBatch),
+                        start: i64,
+                        end: i64|
+     -> Result<Vec<SlotChunk>> {
+        let (cursor_slot, batch) = worker_state;
+        if cursor_slot.is_none() {
+            let _open = cursor_open_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let file = std::fs::File::open(sra_path)?;
+            let mut archive = KarArchive::open(std::io::BufReader::new(file))?;
+            let mut cache_archive = match vdbcache_path {
+                Some(p) => Some(KarArchive::open(std::io::BufReader::new(
+                    std::fs::File::open(p)?,
+                ))?),
+                None => None,
+            };
+            let cache_opt: Option<(&mut KarArchive<_>, &std::path::Path)> =
+                match (&mut cache_archive, vdbcache_path) {
+                    (Some(a), Some(p)) => Some((a, p)),
+                    _ => None,
                 };
-                let cache_opt: Option<(&mut KarArchive<_>, &std::path::Path)> =
-                    match (&mut cache_archive, vdbcache_path) {
-                        (Some(a), Some(p)) => Some((a, p)),
-                        _ => None,
-                    };
-                // `shared` holds Arcs of already-opened mmaps and the parsed
-                // REFERENCE layout: cheap to clone into each worker, where only
-                // the per-worker blob caches get built fresh.
-                *cursor_slot = Some(CsraCursor::open_with_shared(
-                    &mut archive,
-                    sra_path,
-                    cache_opt,
-                    Some(&shared),
-                )?);
+            *cursor_slot = Some(CsraCursor::open_with_shared(
+                &mut archive,
+                sra_path,
+                cache_opt,
+                Some(&shared),
+            )?);
+        }
+        let csra = cursor_slot.as_ref().expect("cursor just opened");
+        if is_cancelled() {
+            return Ok(Vec::new());
+        }
+
+        // Decode the entire chunk with alignment_id-sorted PRIMARY_ALIGNMENT
+        // and RefSeq scans, returning spot bases/quality in spot-id order.
+        csra.read_spots_batch_into(start, end, batch)?;
+
+        // Single tight linear pass over the whole chunk's bases (+ quality
+        // when emitting FASTQ).
+        fourna_to_ascii_in_place(&mut batch.bases);
+        if !config.fasta {
+            for q in batch.quality.iter_mut() {
+                *q = q.wrapping_add(33);
             }
-            let csra = cursor_slot.as_ref().expect("cursor just opened");
-            if is_cancelled() {
-                return Ok(Vec::new());
+        }
+
+        let mut out = SlotBufs::default();
+        let mut linkage_group: Vec<u8> = Vec::new();
+        let mut itoa_buf = itoa::Buffer::new();
+        for sp in &batch.spots {
+            if shared.linkage_group {
+                linkage_group = csra.linkage_group(sp.row_id)?;
             }
-            // Buffers are reused across the chunk's spots; only the per-slot
-            // output (handed to the writer) is allocated per chunk.
-            let mut out = SlotBufs::default();
-            let mut scratch = SpotScratch::default();
-            let mut linkage_group: Vec<u8> = Vec::new();
-            let mut itoa_buf = itoa::Buffer::new();
-            for row_id in start..end {
-                csra.read_spot_into(row_id, &mut scratch)?;
-                if shared.linkage_group {
-                    linkage_group = csra.linkage_group(row_id)?;
-                }
-                fourna_to_ascii_in_place(&mut scratch.bases);
-                for q in scratch.quality.iter_mut() {
-                    *q = q.wrapping_add(33);
-                }
-                // `read_spot` guarantees per-read array agreement; this
-                // catches a quality stream that disagrees with the bases.
-                if scratch.quality.len() != scratch.bases.len() {
+            let seq = &batch.bases[sp.base_start..sp.base_start + sp.base_len];
+            let qual: &[u8] = if config.fasta {
+                &[]
+            } else {
+                if sp.qual_len != sp.base_len {
                     diag.quality_length_mismatches
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                crate::fastq::append_spot(
-                    &mut out,
-                    &SpotParts {
-                        name: itoa_buf.format(row_id).as_bytes(),
-                        linkage_group: &linkage_group,
-                        sequence: &scratch.bases,
-                        quality: &scratch.quality,
-                        read_lengths: &scratch.read_lens,
-                        // Already INSDC `xread_type` bytes, orientation bits
-                        // and all; taken as-is.
-                        read_types: &scratch.read_types,
-                    },
-                    acc,
-                    &fastq_config,
-                );
-            }
-            Ok(out
-                .take()
-                .into_iter()
-                .map(|b| (b.slot, b.bytes, b.records))
-                .collect())
-        };
+                &batch.quality[sp.qual_start..sp.qual_start + sp.qual_len]
+            };
+            let rlens = &batch.read_lens[sp.read_start..sp.read_start + sp.read_count];
+            let rtypes = &batch.read_types[sp.read_start..sp.read_start + sp.read_count];
+            crate::fastq::append_spot(
+                &mut out,
+                &SpotParts {
+                    name: itoa_buf.format(sp.row_id).as_bytes(),
+                    linkage_group: &linkage_group,
+                    sequence: seq,
+                    quality: qual,
+                    read_lengths: rlens,
+                    read_types: rtypes,
+                },
+                acc,
+                &fastq_config,
+            );
+        }
+        Ok(out
+            .take()
+            .into_iter()
+            .map(|b| (b.slot, b.bytes, b.records))
+            .collect())
+    };
 
     // Create a writer for this slot lazily (mirrors the plain path).
     let get_writer = |slot: OutputSlot,
@@ -1831,57 +1843,85 @@ fn run_fastq_csra(
             .num_threads(num_threads)
             .build()
             .map_err(|e| Error::Pipeline(format!("cSRA threadpool: {e}")))?;
-        // Decode a bounded batch of chunks at a time and drain it before
-        // starting the next. Collecting every chunk first would hold the
-        // entire FASTQ output in memory — fine for a 12 MB test fixture,
-        // several GB on a real run. Four chunks per thread keeps every
-        // worker fed while capping the buffer at tens of MB.
-        let batch = num_threads.saturating_mul(4).max(1);
-        // One cursor per pool worker, kept across windows.
-        let worker_cursors: Vec<std::sync::Mutex<Option<CsraCursor>>> = (0..num_threads)
-            .map(|_| std::sync::Mutex::new(None))
+        let batch = num_threads.saturating_mul(2).max(1);
+        let worker_states: Vec<std::sync::Mutex<(Option<CsraCursor>, SpotBatch)>> = (0
+            ..num_threads)
+            .map(|_| std::sync::Mutex::new((None, SpotBatch::default())))
             .collect();
-        for window in chunks.chunks(batch) {
-            if is_cancelled() {
-                break;
-            }
-            let results: Vec<Result<Vec<SlotChunk>>> = pool.install(|| {
-                window
-                    .par_iter()
-                    .map(|(s, e)| {
-                        let idx = rayon::current_thread_index().unwrap_or(0);
-                        let mut slot = worker_cursors[idx]
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        decode_chunk(&mut slot, *s, *e)
-                    })
-                    .collect()
-            });
-            for (chunk_res, (s, e)) in results.into_iter().zip(window.iter()) {
-                let chunk = chunk_res?;
-                spots_read += (e - s) as u64;
-                for (slot, bytes, records) in chunk {
-                    if let Some(ref mut sw) = stdout_writer {
-                        sw.write_all(&bytes).map_err(Error::Io)?;
-                    } else {
-                        get_writer(slot, &mut writers, &mut output_paths)?;
-                        writers
-                            .get_mut(&slot)
-                            .unwrap()
-                            .write_all(&bytes)
-                            .map_err(Error::Io)?;
+
+        // Dedicated writer thread overlaps disk/gzip/stdout writes with rayon
+        // decoding so workers never stall on I/O between windows.
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<SlotChunk>>(batch * 2);
+        let write_result: Result<()> = std::thread::scope(|scope| {
+            let writer_handle = scope.spawn(|| -> Result<u64> {
+                let mut written = 0u64;
+                while let Ok(chunk) = rx.recv() {
+                    for (slot, bytes, records) in chunk {
+                        if let Some(ref mut sw) = stdout_writer {
+                            sw.write_all(&bytes).map_err(Error::Io)?;
+                        } else {
+                            get_writer(slot, &mut writers, &mut output_paths)?;
+                            writers
+                                .get_mut(&slot)
+                                .unwrap()
+                                .write_all(&bytes)
+                                .map_err(Error::Io)?;
+                        }
+                        written += records;
                     }
-                    reads_written += records;
+                }
+                Ok(written)
+            });
+
+            let mut decode_err: Option<Error> = None;
+            'outer: for window in chunks.chunks(batch) {
+                if is_cancelled() {
+                    break;
+                }
+                let results: Vec<Result<Vec<SlotChunk>>> = pool.install(|| {
+                    window
+                        .par_iter()
+                        .map(|(s, e)| {
+                            let idx = rayon::current_thread_index().unwrap_or(0);
+                            let mut state =
+                                worker_states[idx].lock().unwrap_or_else(|p| p.into_inner());
+                            decode_chunk(&mut state, *s, *e)
+                        })
+                        .collect()
+                });
+                for (chunk_res, (s, e)) in results.into_iter().zip(window.iter()) {
+                    match chunk_res {
+                        Ok(chunk) => {
+                            spots_read += (e - s) as u64;
+                            if tx.send(chunk).is_err() {
+                                break 'outer;
+                            }
+                        }
+                        Err(err) => {
+                            decode_err = Some(err);
+                            break 'outer;
+                        }
+                    }
                 }
             }
-        }
+            drop(tx);
+            let w_res = writer_handle
+                .join()
+                .map_err(|_| Error::Pipeline("cSRA writer thread panicked".into()))?;
+            if let Some(err) = decode_err {
+                return Err(err);
+            }
+            reads_written = w_res?;
+            Ok(())
+        });
+        write_result?;
     } else {
-        let mut cursor_slot: Option<CsraCursor> = None;
+        let mut worker_state: (Option<CsraCursor>, SpotBatch) = (None, SpotBatch::default());
         for &(s, e) in &chunks {
             if is_cancelled() {
                 break;
             }
-            let chunk = decode_chunk(&mut cursor_slot, s, e)?;
+            let chunk = decode_chunk(&mut worker_state, s, e)?;
             spots_read += (e - s) as u64;
             for (slot, bytes, records) in chunk {
                 if let Some(ref mut sw) = stdout_writer {
