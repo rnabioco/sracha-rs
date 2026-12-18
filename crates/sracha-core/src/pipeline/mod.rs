@@ -1690,10 +1690,13 @@ fn run_fastq_csra(
     drop(archive);
 
     // Chunk size picked to (a) give batch-sorted PRIMARY_ALIGNMENT / RefSeq
-    // lookups enough reads per chunk (~65k reads at 32k spots) that each
-    // alignment and reference blob is decoded once rather than randomly
-    // thrashed, while (b) keeping memory bounded (~15 MB/worker) and giving
-    // rayon enough chunks to load-balance across all threads.
+    // lookups enough reads per chunk that each alignment and reference blob
+    // is decoded about once rather than randomly thrashed, and (b) give
+    // rayon enough chunks to load-balance across all threads. A chunk's
+    // decode buffers and its formatted output both scale with its spot
+    // count (tens of MB at the cap for paired 2x150 FASTQ), so peak memory
+    // is roughly `(2 * threads + 2)` chunks of output plus one `SpotBatch`
+    // per worker; see the writer channel below.
     let num_threads = config.threads.max(1);
     let chunk_size: u64 = {
         let target_chunks = (num_threads as u64) * 8;
@@ -1854,7 +1857,10 @@ fn run_fastq_csra(
 
         // Dedicated writer thread overlaps disk/gzip/stdout writes with rayon
         // decoding so workers never stall on I/O between windows.
-        let (tx, rx) = crossbeam_channel::bounded::<Vec<SlotChunk>>(batch * 2);
+        // Capacity 1, like the plain path's `QUEUED_BATCHES`: the window of
+        // `batch` finished chunks is already held while the writer drains,
+        // so a deeper queue only multiplies resident output (#54).
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<SlotChunk>>(1);
         let write_result: Result<()> = std::thread::scope(|scope| {
             let writer_handle = scope.spawn(|| -> Result<u64> {
                 let mut written = 0u64;
