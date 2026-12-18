@@ -208,8 +208,8 @@ fn archive_has_seq_column<R: Read + Seek>(
 
 /// Per-accession state shared by every cSRA decode worker.
 ///
-/// Decode constructs a [`CsraCursor`] per chunk — thousands of times for a
-/// large run — so anything whose cost scales with the archive rather than
+/// Each decode worker constructs its own [`CsraCursor`] (cursors hold
+/// per-worker blob caches), so anything whose cost scales with the archive rather than
 /// the chunk belongs here, built once and shared by `Arc`.
 #[derive(Default, Clone)]
 pub struct CsraShared {
@@ -345,7 +345,6 @@ pub struct SpotBatch {
     spot_quality: Vec<u8>,
     pa_scratch: AlignmentRowScratch,
     ref_scratch: Vec<u8>,
-    ref_alt_scratch: Vec<u8>,
 }
 
 impl CsraCursor {
@@ -853,7 +852,6 @@ impl CsraCursor {
                     batch.pa_scratch.global_ref_start,
                     expected_len as u32,
                     &mut batch.ref_scratch,
-                    &mut batch.ref_alt_scratch,
                 )?;
                 if batch.ref_scratch.len() < expected_len {
                     return Err(Error::Format(format!(
@@ -911,7 +909,6 @@ impl CsraCursor {
                     batch.pa_scratch.global_ref_start,
                     ref_span,
                     &mut batch.ref_scratch,
-                    &mut batch.ref_alt_scratch,
                 )?;
                 align_restore_read_into(
                     &batch.ref_scratch,

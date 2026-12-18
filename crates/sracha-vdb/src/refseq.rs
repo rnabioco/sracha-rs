@@ -574,7 +574,9 @@ impl RefSeqObject {
     }
 }
 
-/// Per-worker view over a shared [`RefSeqStore`].
+/// Cheap per-worker handle over a shared [`RefSeqStore`]. Decoded reference
+/// state lives in the store (see `DecodedRefSeq`), so this holds no caches
+/// of its own.
 pub struct RefSeqReaders {
     store: Arc<RefSeqStore>,
 }
@@ -599,7 +601,7 @@ impl RefSeqReaders {
     /// position `pos` within `seq_id`.
     pub fn bases_at(&self, seq_id: &str, pos: u64, len: usize) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(len);
-        self.bases_at_into(seq_id, pos, len, &mut out, &mut Vec::new())?;
+        self.bases_at_into(seq_id, pos, len, &mut out)?;
         Ok(out)
     }
 
@@ -610,7 +612,6 @@ impl RefSeqReaders {
         pos: u64,
         len: usize,
         out: &mut Vec<u8>,
-        _alt_scratch: &mut Vec<u8>,
     ) -> Result<()> {
         let obj = self
             .store

@@ -47,7 +47,7 @@ pub struct ReferenceCursor {
     /// Absent when the run stores no reference bases at all.
     cmp_read: Option<CachedColumn>,
     /// The chunk layout, held in full (see [`ReferenceLayout`]). Shared:
-    /// decode builds a cursor per chunk, and re-reading this each time
+    /// each decode worker builds a cursor, and re-reading this each time
     /// costs far more than the lookups it saves.
     layout: Arc<ReferenceLayout>,
     /// Locally-materialised refseq objects, when the caller supplied them.
@@ -185,11 +185,10 @@ impl ReferenceCursor {
     /// position `global_ref_start`, as 4na-bin bytes (one nibble per byte,
     /// low nibble populated). Spans chunk boundaries as needed. Adjacent
     /// spans touching the same REFERENCE blob skip re-decode entirely via
-    /// `CachedColumn`.
+    /// the per-column blob cache.
     pub fn fetch_span(&self, global_ref_start: u64, ref_len: u32) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(ref_len as usize);
-        let mut alt_scratch = Vec::new();
-        self.fetch_span_into(global_ref_start, ref_len, &mut out, &mut alt_scratch)?;
+        self.fetch_span_into(global_ref_start, ref_len, &mut out)?;
         Ok(out)
     }
 
@@ -200,7 +199,6 @@ impl ReferenceCursor {
         global_ref_start: u64,
         ref_len: u32,
         out: &mut Vec<u8>,
-        alt_scratch: &mut Vec<u8>,
     ) -> Result<()> {
         let (first_chunk_row, mut offset_in_chunk) =
             plan_span_start(global_ref_start, self.max_seq_len);
@@ -221,7 +219,6 @@ impl ReferenceCursor {
             let take = remaining.min(available);
             self.chunk_bases_into(
                 out,
-                alt_scratch,
                 chunk_row,
                 chunk_len,
                 offset_in_chunk,
@@ -246,7 +243,6 @@ impl ReferenceCursor {
     fn chunk_bases_into(
         &self,
         out: &mut Vec<u8>,
-        alt_scratch: &mut Vec<u8>,
         chunk_row: i64,
         chunk_len: usize,
         offset: usize,
@@ -298,7 +294,6 @@ impl ReferenceCursor {
             seq_start - 1 + offset as u64,
             take,
             out,
-            alt_scratch,
         )
     }
 
@@ -338,7 +333,7 @@ impl ReferenceLayout {
     /// Open the REFERENCE layout columns from an archive and read them in.
     ///
     /// Build this **once per accession** and share the `Arc`: decode
-    /// workers construct a `ReferenceCursor` per chunk, and re-reading the
+    /// workers each construct a `ReferenceCursor`, and re-reading the
     /// layout each time costs more than the random lookups it replaces.
     pub fn open<R: Read + Seek>(
         archive: &mut KarArchive<R>,
