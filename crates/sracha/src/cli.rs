@@ -472,7 +472,9 @@ pub fn auto_scale_connections(raw: usize) -> bool {
 
 #[derive(Args)]
 pub struct FastqArgs {
-    /// SRA file path(s) (.sra files from `sracha fetch`)
+    /// Local `.sra` path(s) or remote `https://` / `s3://` SRA archive URL(s)
+    /// (remote URLs stream via HTTP byte-range requests; combine with `-X` or
+    /// `-Z` to decode a spot prefix without downloading the full archive)
     #[arg(required = true)]
     pub inputs: Vec<String>,
 

@@ -156,6 +156,14 @@ impl DeflineTemplate {
             .any(|t| matches!(t, DeflineToken::Var(DeflineVar::SpotGroup)))
     }
 
+    /// Whether the template references `$sn`, so decoders can skip opening
+    /// `NAME`/`X`/`Y`/`NAME_FMT`/`skey` when a custom defline omits spot names.
+    pub fn uses_spot_name(&self) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| matches!(t, DeflineToken::Var(DeflineVar::SpotName)))
+    }
+
     /// Append the substituted defline *body* (no `@`/`>` prefix, no newline).
     #[allow(clippy::too_many_arguments)]
     fn append_body(
