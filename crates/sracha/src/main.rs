@@ -288,6 +288,57 @@ async fn main() -> Result<()> {
             // Inputs skipped because sracha can't reconstruct their cSRA.
             let mut fastq_skipped: Vec<String> = Vec::new();
             for input in &args.inputs {
+                let remote_url: Option<String> =
+                    if input.starts_with("http://") || input.starts_with("https://") {
+                        Some(input.clone())
+                    } else if let Some(rest) = input.strip_prefix("s3://") {
+                        rest.split_once('/')
+                            .map(|(bucket, key)| format!("https://{bucket}.s3.amazonaws.com/{key}"))
+                    } else {
+                        None
+                    };
+
+                if let Some(url) = remote_url {
+                    let pipeline_config = args.pipeline_config(split_mode, compression);
+                    let url_for_task = url.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        sracha_core::pipeline::run_fastq_remote(
+                            &url_for_task,
+                            None,
+                            &pipeline_config,
+                        )
+                    })
+                    .await
+                    .context("remote fastq task panicked")?;
+
+                    let (stats, transfer, archive_size) = match res {
+                        Ok(v) => v,
+                        Err(sracha_core::error::Error::CsraUnsupported { accession, message }) => {
+                            let client = sracha_core::http::default_client();
+                            suggest_ena_fallback(&client, &accession, &message).await;
+                            fastq_skipped.push(accession);
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+
+                    eprintln!(
+                        "{}: {} spots, {} reads written ({} / {} transferred in {} requests)",
+                        style::header(&stats.accession),
+                        style::count(stats.spots_read),
+                        style::count(stats.reads_written),
+                        style::value(format_size(transfer.bytes_fetched())),
+                        style::value(format_size(archive_size)),
+                        style::count(transfer.requests()),
+                    );
+                    if !args.stdout {
+                        for path in &stats.output_files {
+                            eprintln!("  wrote {}", style::path(path.display()));
+                        }
+                    }
+                    continue;
+                }
+
                 let sra_path = std::path::Path::new(input);
                 if !sra_path.exists() {
                     eprintln!(

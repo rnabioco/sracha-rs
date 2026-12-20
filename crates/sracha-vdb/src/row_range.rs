@@ -45,6 +45,13 @@ impl RowRanges {
         Ok(Self { segments })
     }
 
+    /// Construct a `RowRanges` covering a single inclusive row-ID span `lo..=hi`.
+    pub fn closed(lo: i64, hi: i64) -> Self {
+        Self {
+            segments: vec![Segment::Closed(lo, hi)],
+        }
+    }
+
     /// `true` when no segments were parsed (caller: dump every row).
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
