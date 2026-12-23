@@ -161,6 +161,9 @@ Advanced:
       --keep-sra
           Keep the downloaded SRA file in the output directory instead of deleting it after decode. Useful for validation runs that want to re-run another tool (e.g. `fasterq-dump`) on the same input
 
+      --ena-only
+          Download ENA's FASTQ files or fail. Never contacts NCBI or falls back to it, so options that need the SRA archive are rejected
+
       --prefer-ena
           Try ENA FASTQ mirrors first; fall back to NCBI if ENA has no FASTQ or the output config is incompatible. Requires gzip compression and split-3 or split-files (Phase 1 scope). Skips VDB decode entirely
 

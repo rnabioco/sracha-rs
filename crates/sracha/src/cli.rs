@@ -569,6 +569,21 @@ pub struct GetArgs {
     #[arg(long, help_heading = "Advanced", display_order = 10)]
     pub prefer_ena: bool,
 
+    /// Download ENA's FASTQ files or fail. Never contacts NCBI or falls back
+    /// to it, so options that need the SRA archive are rejected.
+    #[arg(
+        long,
+        help_heading = "Advanced",
+        display_order = 10,
+        conflicts_with_all = [
+            "prefer_ena", "prefer_sdl", "keep_sra", "format", "dry_run", "metadata",
+            "fasta", "stdout", "zstd", "zstd_level", "no_gzip", "gzip_level",
+            "min_spot_id", "max_spot_id", "read_filter", "min_read_len",
+            "include_technical", "seq_defline", "qual_defline",
+        ],
+    )]
+    pub ena_only: bool,
+
     /// Max concurrent S3 HEAD probes during accession resolution.
     /// Default 64; clamped to 1–256. The HTTP client's per-host
     /// connection pool is sized to match this value at startup, so
@@ -915,6 +930,25 @@ mod tests {
             help("fastq"),
             include_str!("../tests/snapshots/fastq-help.txt")
         );
+    }
+
+    #[test]
+    fn ena_only_rejects_options_that_need_the_sra_archive() {
+        for extra in [
+            &["--prefer-ena"][..],
+            &["--fasta"],
+            &["--no-gzip"],
+            &["--keep-sra"],
+            &["--format", "sralite"],
+            &["--read-filter", "pass"],
+            &["-X", "10"],
+        ] {
+            let args = ["sracha", "get", "SRR1", "--ena-only"]
+                .into_iter()
+                .chain(extra.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{extra:?}");
+        }
+        assert!(get_args(&["get", "SRR1", "--ena-only"]).ena_only);
     }
 
     #[test]

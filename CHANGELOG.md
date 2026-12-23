@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Features
+
+- `sracha get --ena-only` downloads ENA's FASTQ files or fails, without ever
+  falling back to NCBI ([#245]).
+
+### Thanks
+
+- @Alexandra2022kzn ([#245])
+
+[#245]: https://github.com/rnabioco/sracha-rs/issues/245
+
+## Unreleased
+
 ### Fixes
 
 - `--read-filter` had no effect: archives store the column as `RD_FILTER`, and
