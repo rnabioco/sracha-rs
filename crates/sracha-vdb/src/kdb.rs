@@ -954,6 +954,46 @@ impl ColumnReader {
         Ok(reader)
     }
 
+    /// Replace the fetched byte windows for a [`ColumnData::Ranged`] column
+    /// with the blobs covering `window`.
+    ///
+    /// No-op for local `Mmap` or `InMemory` columns, and a 0-RTT cache hit
+    /// when the existing windows already cover every byte range needed for
+    /// `window` (common for coarse metadata columns like `READ_TYPE` or
+    /// `READ_LEN` where one blob spans millions of rows).
+    pub fn fetch_window<R: std::io::Read + Seek>(
+        &mut self,
+        archive: &mut KarArchive<R>,
+        col_path: &str,
+        window: &RowWindow,
+    ) -> Result<()> {
+        if !matches!(self.data, DataSource::Windows(_)) {
+            return Ok(());
+        }
+        let data_path = format!("{col_path}/data");
+        let Some((_, file_size)) = archive.file_location(&data_path) else {
+            return Ok(());
+        };
+        let ranges = self.window_byte_ranges(window, file_size as usize);
+        if let DataSource::Windows(existing) = &self.data
+            && ranges.iter().all(|&(start, len)| {
+                existing
+                    .iter()
+                    .any(|w| start >= w.start && start + len <= w.start + w.bytes.len())
+            })
+        {
+            return Ok(());
+        }
+        let mut windows = Vec::with_capacity(ranges.len());
+        for (start, len) in ranges {
+            let bytes = archive.read_file_range(&data_path, start as u64, len as u64)?;
+            tracing::debug!("{col_path}: fetched {} bytes at data+{start}", bytes.len());
+            windows.push(DataWindow { start, bytes });
+        }
+        self.data = DataSource::Windows(windows);
+        Ok(())
+    }
+
     /// Resolve a [`RowWindow`] to the coalesced byte ranges of the column's
     /// `data` file that must be fetched to serve it.
     fn window_byte_ranges(&self, window: &RowWindow, data_size: usize) -> Vec<(usize, usize)> {

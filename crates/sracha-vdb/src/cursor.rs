@@ -7,8 +7,9 @@ use std::io::{Read, Seek};
 
 use crate::error::{Error, Result};
 use crate::kar::KarArchive;
-use crate::kdb::ColumnReader;
+use crate::kdb::{ColumnData, ColumnReader, RowWindow};
 use crate::metadata::ReadDescriptor;
+use crate::row_range::RowRanges;
 
 // ---------------------------------------------------------------------------
 // Column names within the SEQUENCE table
@@ -36,12 +37,50 @@ const COL_NAME_FMT: &str = "NAME_FMT";
 // VdbCursor
 // ---------------------------------------------------------------------------
 
+/// Options controlling which optional columns [`VdbCursor::open_table_with_data`]
+/// opens. Skipping unused columns avoids both index and data transfers on remote
+/// range-backed archives (and avoids unnecessary mmaps locally).
+#[derive(Debug, Clone, Copy)]
+pub struct CursorOpenOptions {
+    /// Open `QUALITY` / `ORIGINAL_QUALITY` (still skipped automatically for SRA-Lite).
+    pub load_quality: bool,
+    /// Open spot-name columns (`NAME`/`SPOT_NAME`, `X`, `Y`, `NAME_FMT`).
+    pub load_names: bool,
+    /// Open `READ_FILTER` (still opened automatically for SRA-Lite quality synthesis).
+    pub load_read_filter: bool,
+    /// Open `SPOT_GROUP`.
+    pub load_spot_group: bool,
+}
+
+impl CursorOpenOptions {
+    /// Open every available column (default local behavior).
+    pub const fn all() -> Self {
+        Self {
+            load_quality: true,
+            load_names: true,
+            load_read_filter: true,
+            load_spot_group: true,
+        }
+    }
+}
+
+impl Default for CursorOpenOptions {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
 /// High-level cursor that reads SEQUENCE table columns and yields spot data.
 ///
 /// The cursor opens the required `READ` column and any available optional
 /// columns (`QUALITY`, `READ_LEN`, `READ_TYPE`, `READ_FILTER`, `NAME`,
 /// `SPOT_GROUP`).
 pub struct VdbCursor {
+    col_base: String,
+    quality_col_name: Option<&'static str>,
+    name_col_name: Option<&'static str>,
+    read_filter_col_name: Option<&'static str>,
+    archive_has_quality: bool,
     read_col: ColumnReader,
     quality_col: Option<ColumnReader>,
     read_len_col: Option<ColumnReader>,
@@ -105,6 +144,26 @@ impl VdbCursor {
         sra_path: &std::path::Path,
         table: &str,
     ) -> Result<Self> {
+        Self::open_table_with_data(
+            archive,
+            ColumnData::Local(sra_path),
+            table,
+            &CursorOpenOptions::all(),
+        )
+    }
+
+    /// Open a specific table using either a local mmap (`ColumnData::Local`) or
+    /// remote HTTP range-backed access (`ColumnData::Ranged`).
+    ///
+    /// For `ColumnData::Ranged`, only column metadata and blob indexes are read
+    /// up front (`RowWindow::None`); callers load blob data batch-by-batch via
+    /// [`fetch_batch_windows`](Self::fetch_batch_windows).
+    pub fn open_table_with_data<R: Read + Seek>(
+        archive: &mut KarArchive<R>,
+        data: ColumnData<'_>,
+        table: &str,
+        opts: &CursorOpenOptions,
+    ) -> Result<Self> {
         let seq_col_base = find_table_col_base(archive, table)?;
         reject_if_csra(archive, &seq_col_base)?;
 
@@ -115,60 +174,163 @@ impl VdbCursor {
         let quality_histogram = read_stats_quality_from_archive(archive, table);
         let is_sra_lite = Self::detect_sra_lite(archive);
 
-        // READ is required.
-        let read_col = ColumnReader::open(archive, &format!("{seq_col_base}/{COL_READ}"), sra_path)
-            .map_err(|_| Error::ColumnNotFound {
-                table: "SEQUENCE".into(),
-                column: COL_READ.into(),
-            })?;
+        // For Ranged mode we open with RowWindow::None and fetch batch-by-batch;
+        // Local mode ignores the window and mmaps the full column.
+        let init_window = RowWindow::None;
 
-        // Optional columns — open each, swallowing errors.
-        // Try QUALITY first, then ORIGINAL_QUALITY as fallback.
-        let quality_col =
-            ColumnReader::open(archive, &format!("{seq_col_base}/{COL_QUALITY}"), sra_path)
-                .or_else(|_| {
-                    ColumnReader::open(
-                        archive,
-                        &format!("{seq_col_base}/{COL_QUALITY_ALT}"),
-                        sra_path,
-                    )
-                })
-                .ok();
-        let read_len_col =
-            ColumnReader::open(archive, &format!("{seq_col_base}/{COL_READ_LEN}"), sra_path).ok();
-        let read_type_col = ColumnReader::open(
+        // READ is required.
+        let read_col = ColumnReader::open_windowed(
+            archive,
+            &format!("{seq_col_base}/{COL_READ}"),
+            data,
+            &init_window,
+        )
+        .map_err(|_| Error::ColumnNotFound {
+            table: "SEQUENCE".into(),
+            column: COL_READ.into(),
+        })?;
+
+        let has_qual_entry = archive
+            .file_location(&format!("{seq_col_base}/{COL_QUALITY}/idx1"))
+            .is_some();
+        let has_qual_alt_entry = archive
+            .file_location(&format!("{seq_col_base}/{COL_QUALITY_ALT}/idx1"))
+            .is_some();
+        let archive_has_quality = has_qual_entry || has_qual_alt_entry;
+
+        // Optional columns — open each only when needed and present in TOC.
+        // Try QUALITY first, then ORIGINAL_QUALITY as fallback. Skip when the
+        // caller asked to omit quality (e.g. --fasta), and for SRA-Lite over
+        // the network, where the stored placeholder would cost a transfer.
+        // Local SRA-Lite cursors still open it so `info` can list the column.
+        let skip_lite_quality = is_sra_lite && matches!(data, ColumnData::Ranged);
+        let (quality_col, quality_col_name) = if opts.load_quality && !skip_lite_quality {
+            if let Ok(c) = ColumnReader::open_windowed(
+                archive,
+                &format!("{seq_col_base}/{COL_QUALITY}"),
+                data,
+                &init_window,
+            ) {
+                (Some(c), Some(COL_QUALITY))
+            } else if let Ok(c) = ColumnReader::open_windowed(
+                archive,
+                &format!("{seq_col_base}/{COL_QUALITY_ALT}"),
+                data,
+                &init_window,
+            ) {
+                (Some(c), Some(COL_QUALITY_ALT))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let read_len_col = ColumnReader::open_windowed(
+            archive,
+            &format!("{seq_col_base}/{COL_READ_LEN}"),
+            data,
+            &init_window,
+        )
+        .ok();
+        let read_type_col = ColumnReader::open_windowed(
             archive,
             &format!("{seq_col_base}/{COL_READ_TYPE}"),
-            sra_path,
+            data,
+            &init_window,
         )
         .ok();
-        let read_filter_col = [COL_RD_FILTER, COL_READ_FILTER].iter().find_map(|name| {
-            ColumnReader::open(archive, &format!("{seq_col_base}/{name}"), sra_path).ok()
-        });
+        let (read_filter_col, read_filter_col_name) =
+            if opts.load_read_filter || is_sra_lite || !archive_has_quality {
+                [COL_RD_FILTER, COL_READ_FILTER]
+                    .into_iter()
+                    .find_map(|name| {
+                        ColumnReader::open_windowed(
+                            archive,
+                            &format!("{seq_col_base}/{name}"),
+                            data,
+                            &init_window,
+                        )
+                        .ok()
+                        .map(|c| (Some(c), Some(name)))
+                    })
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+
         // NAME column: try NAME first, then SPOT_NAME.
-        let name_col = ColumnReader::open(archive, &format!("{seq_col_base}/{COL_NAME}"), sra_path)
-            .or_else(|_| {
-                ColumnReader::open(
-                    archive,
-                    &format!("{seq_col_base}/{COL_SPOT_NAME}"),
-                    sra_path,
-                )
-            })
-            .ok();
-        let spot_group_col = ColumnReader::open(
+        let (name_col, name_col_name) = if opts.load_names {
+            if let Ok(c) = ColumnReader::open_windowed(
+                archive,
+                &format!("{seq_col_base}/{COL_NAME}"),
+                data,
+                &init_window,
+            ) {
+                (Some(c), Some(COL_NAME))
+            } else if let Ok(c) = ColumnReader::open_windowed(
+                archive,
+                &format!("{seq_col_base}/{COL_SPOT_NAME}"),
+                data,
+                &init_window,
+            ) {
+                (Some(c), Some(COL_SPOT_NAME))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let spot_group_col = if opts.load_spot_group {
+            ColumnReader::open_windowed(
+                archive,
+                &format!("{seq_col_base}/{COL_SPOT_GROUP}"),
+                data,
+                &init_window,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        // ALTREAD carries the 4na N-base ambiguity mask and is always needed
+        // regardless of whether spot names are emitted.
+        let altread_col = ColumnReader::open_windowed(
             archive,
-            &format!("{seq_col_base}/{COL_SPOT_GROUP}"),
-            sra_path,
+            &format!("{seq_col_base}/{COL_ALTREAD}"),
+            data,
+            &init_window,
         )
         .ok();
 
-        // Illumina name reconstruction columns (ALTREAD templates + X/Y coords).
-        let altread_col =
-            ColumnReader::open(archive, &format!("{seq_col_base}/{COL_ALTREAD}"), sra_path).ok();
-        let x_col = ColumnReader::open(archive, &format!("{seq_col_base}/{COL_X}"), sra_path).ok();
-        let y_col = ColumnReader::open(archive, &format!("{seq_col_base}/{COL_Y}"), sra_path).ok();
-        let name_fmt_col =
-            ColumnReader::open(archive, &format!("{seq_col_base}/{COL_NAME_FMT}"), sra_path).ok();
+        let (x_col, y_col, name_fmt_col) = if opts.load_names {
+            (
+                ColumnReader::open_windowed(
+                    archive,
+                    &format!("{seq_col_base}/{COL_X}"),
+                    data,
+                    &init_window,
+                )
+                .ok(),
+                ColumnReader::open_windowed(
+                    archive,
+                    &format!("{seq_col_base}/{COL_Y}"),
+                    data,
+                    &init_window,
+                )
+                .ok(),
+                ColumnReader::open_windowed(
+                    archive,
+                    &format!("{seq_col_base}/{COL_NAME_FMT}"),
+                    data,
+                    &init_window,
+                )
+                .ok(),
+            )
+        } else {
+            (None, None, None)
+        };
 
         if name_col.is_some() {
             tracing::debug!("found physical NAME/SPOT_NAME column");
@@ -186,6 +348,11 @@ impl VdbCursor {
         let row_count = read_col.row_count();
 
         Ok(Self {
+            col_base: seq_col_base,
+            quality_col_name,
+            name_col_name,
+            read_filter_col_name,
+            archive_has_quality,
             read_col,
             quality_col,
             read_len_col,
@@ -205,6 +372,104 @@ impl VdbCursor {
             platform,
             is_sra_lite,
         })
+    }
+
+    /// Ensure the first `READ` blob is loaded (for `fixed_spot_len` probing on
+    /// archives lacking `READ_LEN`). No-op on local mmap cursors.
+    pub fn fetch_first_read_blob<R: Read + Seek>(
+        &mut self,
+        archive: &mut KarArchive<R>,
+    ) -> Result<()> {
+        let path = format!("{}/{COL_READ}", self.col_base);
+        self.read_col
+            .fetch_window(archive, &path, &RowWindow::First)
+    }
+
+    /// Fetch the byte windows covering `READ` blobs `batch_blobs` across every
+    /// open column. No-op on local mmap cursors; replaces the previous batch's
+    /// in-memory buffers on remote range-backed cursors so RSS stays bounded.
+    pub fn fetch_batch_windows<R: Read + Seek>(
+        &mut self,
+        archive: &mut KarArchive<R>,
+        batch_blobs: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let blobs = self.read_col.blobs();
+        if batch_blobs.is_empty() || batch_blobs.start >= blobs.len() {
+            return Ok(());
+        }
+        let end_idx = batch_blobs.end.min(blobs.len());
+        let lo_id = blobs[batch_blobs.start].start_id;
+        let last_blob = &blobs[end_idx - 1];
+        let hi_id = if last_blob.id_range == 0 {
+            last_blob.start_id
+        } else {
+            last_blob.start_id + i64::from(last_blob.id_range) - 1
+        };
+
+        let read_win = RowWindow::Rows(RowRanges::closed(lo_id, hi_id));
+        let base = &self.col_base;
+
+        self.read_col
+            .fetch_window(archive, &format!("{base}/{COL_READ}"), &read_win)?;
+
+        // Helper for columns indexed by `bi` in the decode loop (`QUALITY`,
+        // `NAME`, `X`, `Y`): union the READ row-ID span with the column's own
+        // `blobs[batch_blobs]` span so index-paired lookups are always in-window.
+        let indexed_window = |col: &ColumnReader| -> RowWindow {
+            let mut lo = lo_id;
+            let mut hi = hi_id;
+            let cb = col.blobs();
+            if batch_blobs.start < cb.len() {
+                let c_end = end_idx.min(cb.len());
+                let first = &cb[batch_blobs.start];
+                let last = &cb[c_end - 1];
+                lo = lo.min(first.start_id);
+                let last_end = if last.id_range == 0 {
+                    last.start_id
+                } else {
+                    last.start_id + i64::from(last.id_range) - 1
+                };
+                hi = hi.max(last_end);
+            }
+            RowWindow::Rows(RowRanges::closed(lo, hi))
+        };
+
+        if let (Some(col), Some(name)) = (self.quality_col.as_mut(), self.quality_col_name) {
+            let win = indexed_window(col);
+            col.fetch_window(archive, &format!("{base}/{name}"), &win)?;
+        }
+        if let Some(col) = self.read_len_col.as_mut() {
+            col.fetch_window(archive, &format!("{base}/{COL_READ_LEN}"), &read_win)?;
+        }
+        if let Some(col) = self.read_type_col.as_mut() {
+            col.fetch_window(archive, &format!("{base}/{COL_READ_TYPE}"), &read_win)?;
+        }
+        if let (Some(col), Some(name)) = (self.read_filter_col.as_mut(), self.read_filter_col_name)
+        {
+            col.fetch_window(archive, &format!("{base}/{name}"), &read_win)?;
+        }
+        if let Some(col) = self.spot_group_col.as_mut() {
+            col.fetch_window(archive, &format!("{base}/{COL_SPOT_GROUP}"), &read_win)?;
+        }
+        if let Some(col) = self.altread_col.as_mut() {
+            col.fetch_window(archive, &format!("{base}/{COL_ALTREAD}"), &read_win)?;
+        }
+        if let (Some(col), Some(name)) = (self.name_col.as_mut(), self.name_col_name) {
+            let win = indexed_window(col);
+            col.fetch_window(archive, &format!("{base}/{name}"), &win)?;
+        }
+        if let Some(col) = self.x_col.as_mut() {
+            let win = indexed_window(col);
+            col.fetch_window(archive, &format!("{base}/{COL_X}"), &win)?;
+        }
+        if let Some(col) = self.y_col.as_mut() {
+            let win = indexed_window(col);
+            col.fetch_window(archive, &format!("{base}/{COL_Y}"), &win)?;
+        }
+        if let Some(col) = self.name_fmt_col.as_mut() {
+            col.fetch_window(archive, &format!("{base}/{COL_NAME_FMT}"), &read_win)?;
+        }
+        Ok(())
     }
 
     /// Biological bases the loader recorded for this run
@@ -243,7 +508,7 @@ impl VdbCursor {
     ///
     /// Returns `false` for SRA-lite files that omit the QUALITY column.
     pub fn has_quality(&self) -> bool {
-        self.quality_col.is_some()
+        self.archive_has_quality
     }
 
     /// Reference to the READ column reader.

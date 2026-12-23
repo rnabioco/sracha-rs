@@ -36,6 +36,18 @@ const BLOCK_SIZE: u64 = 64 * 1024;
 /// insertion order, which suits the forward-ish walk of a TOC scan.
 const MAX_CACHED_BLOCKS: usize = 512;
 
+/// Reads strictly larger than this bypass the 64 KiB metadata block cache and
+/// stream directly into the caller's buffer (in parallel 8 MiB range chunks
+/// when large). Avoids evicting the metadata cache and prevents O(N^2) re-fetch
+/// thrashing when a single read exceeds `MAX_CACHED_BLOCKS * BLOCK_SIZE`.
+const DIRECT_READ_THRESHOLD: u64 = 512 * 1024;
+
+/// Chunk size for parallel range fetches on large direct reads.
+const PARALLEL_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Maximum concurrent HTTP range requests per large direct read.
+const MAX_PARALLEL_CONNS: usize = 8;
+
 /// Matches `download::MAX_RETRIES` — transient 5xx and connection resets
 /// on NCBI's mirror are common enough to be worth retrying, rare enough
 /// that three attempts is plenty.
@@ -94,6 +106,7 @@ impl HttpRangeReader {
     pub fn with_stats(url: &str, stats: TransferStats) -> io::Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .user_agent(format!("sracha/{}", env!("CARGO_PKG_VERSION")))
+            .pool_max_idle_per_host(MAX_PARALLEL_CONNS * 2)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .build()
@@ -173,7 +186,7 @@ impl HttpRangeReader {
             }
 
             self.stats.0.requests.fetch_add(1, Ordering::Relaxed);
-            match self.try_fetch(&range) {
+            match self.try_fetch(&range, len as usize) {
                 Ok(bytes) => {
                     self.stats
                         .0
@@ -188,7 +201,7 @@ impl HttpRangeReader {
         Err(last.unwrap_or_else(|| io::Error::other("range request failed")))
     }
 
-    fn try_fetch(&self, range: &str) -> io::Result<Vec<u8>> {
+    fn try_fetch(&self, range: &str, expected_len: usize) -> io::Result<Vec<u8>> {
         let resp = self
             .client
             .get(&self.url)
@@ -207,9 +220,76 @@ impl HttpRangeReader {
             )));
         }
 
-        resp.bytes()
+        let bytes = resp
+            .bytes()
             .map(|b| b.to_vec())
-            .map_err(|e| io::Error::other(format!("reading range {range}: {e}")))
+            .map_err(|e| io::Error::other(format!("reading range {range}: {e}")))?;
+
+        if bytes.len() != expected_len {
+            return Err(io::Error::other(format!(
+                "short range response for {range}: got {} bytes, expected {expected_len}",
+                bytes.len()
+            )));
+        }
+
+        Ok(bytes)
+    }
+
+    /// Fetch `[start, start + buf.len())` directly into `buf`, bypassing the
+    /// small-block metadata cache. Splits ranges larger than
+    /// `PARALLEL_CHUNK_SIZE` across up to `MAX_PARALLEL_CONNS` concurrent HTTP
+    /// range requests to saturate object-store bandwidth.
+    fn read_range_direct(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.len() <= PARALLEL_CHUNK_SIZE {
+            let bytes = self.fetch(start, buf.len() as u64)?;
+            buf.copy_from_slice(&bytes);
+            return Ok(());
+        }
+
+        let mut work: std::collections::VecDeque<(u64, &mut [u8])> =
+            std::collections::VecDeque::new();
+        let mut off = start;
+        for chunk in buf.chunks_mut(PARALLEL_CHUNK_SIZE) {
+            let len = chunk.len() as u64;
+            work.push_back((off, chunk));
+            off += len;
+        }
+        let n_workers = work.len().min(MAX_PARALLEL_CONNS);
+        let queue = std::sync::Mutex::new(work);
+        let first_err: std::sync::Mutex<Option<io::Error>> = std::sync::Mutex::new(None);
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            for _ in 0..n_workers {
+                s.spawn(|| {
+                    while !aborted.load(Ordering::Relaxed) {
+                        let next = {
+                            let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                            q.pop_front()
+                        };
+                        let Some((chunk_off, dst)) = next else {
+                            break;
+                        };
+                        match self.fetch(chunk_off, dst.len() as u64) {
+                            Ok(bytes) => dst.copy_from_slice(&bytes),
+                            Err(e) => {
+                                aborted.store(true, Ordering::Relaxed);
+                                let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Return the cached block `idx`, fetching it (with any adjacent
@@ -258,6 +338,17 @@ impl Read for HttpRangeReader {
             return Ok(0);
         }
         let want = (buf.len() as u64).min(self.len - self.pos);
+
+        // Large reads (e.g. fetching a batch of column data blobs) bypass the
+        // 64 KiB metadata cache so we never evict cached index/TOC blocks or
+        // thrash when `want > MAX_CACHED_BLOCKS * BLOCK_SIZE`.
+        if want > DIRECT_READ_THRESHOLD {
+            let n = want as usize;
+            self.read_range_direct(self.pos, &mut buf[..n])?;
+            self.pos += want;
+            return Ok(n);
+        }
+
         let idx = self.pos / BLOCK_SIZE;
         let last = (self.pos + want - 1) / BLOCK_SIZE;
 
@@ -454,6 +545,29 @@ mod tests {
         let mut buf = Vec::new();
         r.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, data[990..]);
+
+        shutdown(&url);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn large_read_bypasses_cache_and_fetches_in_parallel_chunks() {
+        // Larger than 2 * PARALLEL_CHUNK_SIZE (16 MiB) so it exercises both
+        // the direct-read bypass and the multi-chunk parallel worker path.
+        let len = PARALLEL_CHUNK_SIZE * 2 + 123_456;
+        let data = body(len);
+        let (url, handle) = serve(data.clone());
+
+        let mut r = HttpRangeReader::open(&url).unwrap();
+        let reqs_before = r.stats().requests();
+        let bytes_before = r.stats().bytes_fetched();
+        let mut buf = vec![0u8; len - 100];
+        r.seek(SeekFrom::Start(100)).unwrap();
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, data[100..]);
+        // Exactly 3 chunks (8 MiB + 8 MiB + remainder), zero duplicate fetches.
+        assert_eq!(r.stats().requests() - reqs_before, 3);
+        assert_eq!(r.stats().bytes_fetched() - bytes_before, buf.len() as u64);
 
         shutdown(&url);
         handle.join().unwrap();

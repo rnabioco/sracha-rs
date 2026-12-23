@@ -548,7 +548,37 @@ async fn main() -> Result<()> {
                     compressed: !matches!(compression, sracha_core::fastq::CompressionMode::None),
                 }
             };
-            let sizes = expected_bytes_each(&resolved_all, &ena_results, disposition);
+            let mut sizes = expected_bytes_each(&resolved_all, &ena_results, disposition);
+            // Runs whose spot window is read over range requests cost only
+            // their share of the archive and output.
+            let window_config = args.pipeline_config(split_mode, compression);
+            let window_config = sracha_core::pipeline::PipelineConfig {
+                keep_sra: args.keep_sra,
+                metadata: args.metadata.map(Into::into),
+                ..window_config
+            };
+            let stream_shares: Vec<Option<f64>> = resolved_all
+                .iter()
+                .zip(&ena_results)
+                .map(|(r, ena)| {
+                    if ena.is_some() {
+                        return None;
+                    }
+                    let spots = r.run_info.as_ref().and_then(|ri| ri.spots);
+                    sracha_core::pipeline::window_stream_share(&window_config, spots)
+                })
+                .collect();
+            for (size, share) in sizes.iter_mut().zip(&stream_shares) {
+                if let Some(share) = share {
+                    *size = (*size as f64 * share).ceil() as u64;
+                }
+            }
+            // Neither ENA-served nor streamed runs download an archive.
+            let no_download: Vec<bool> = ena_results
+                .iter()
+                .zip(&stream_shares)
+                .map(|(ena, share)| ena.is_some() || share.is_some())
+                .collect();
             check_download_confirmation(&resolved_all, &sizes, args.yes, has_projects)?;
             if !args.no_disk_check {
                 check_disk_space(peak_disk_bytes(&sizes, disposition), &args.output_dir)?;
@@ -677,11 +707,11 @@ async fn main() -> Result<()> {
             // that will go through the NCBI path. Skip ENA indices — they
             // don't need prefetching.
             let mut seeded = 0usize;
-            for (j, ena) in ena_results.iter().enumerate() {
+            for (j, &skip) in no_download.iter().enumerate() {
                 if seeded >= prefetch_depth {
                     break;
                 }
-                if ena.is_none() {
+                if !skip {
                     pending_downloads.push_back(spawn_download(j));
                     seeded += 1;
                 }
@@ -693,7 +723,7 @@ async fn main() -> Result<()> {
                 let mut n = 0usize;
                 let mut count = 0usize;
                 while count < prefetch_depth && n < resolved_all.len() {
-                    if ena_results[n].is_none() {
+                    if !no_download[n] {
                         count += 1;
                     }
                     n += 1;
@@ -739,6 +769,76 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
+                // ---- Spot window over range requests ------------------------------
+                if stream_shares[i].is_some() {
+                    let mut result = tokio::task::block_in_place(|| {
+                        sracha_core::pipeline::stream_window(resolved, &pipeline_config)
+                    });
+                    // Download the archive if streaming fails for a reason a
+                    // local decode might not share. Not under `--stdout`, where
+                    // records already written can't be taken back.
+                    if let Err(e) = &result
+                        && !args.stdout
+                        && !matches!(
+                            e,
+                            sracha_core::error::Error::Cancelled { .. }
+                                | sracha_core::error::Error::CsraUnsupported { .. }
+                                | sracha_core::error::Error::UnsupportedPlatform { .. }
+                        )
+                    {
+                        eprintln!(
+                            "{}: streaming failed ({e}); downloading the archive instead",
+                            style::header(&resolved.accession),
+                        );
+                        result =
+                            match sracha_core::pipeline::download_sra(resolved, &pipeline_config)
+                                .await
+                            {
+                                Ok(d) => tokio::task::block_in_place(|| {
+                                    sracha_core::pipeline::decode_sra(&d, &pipeline_config)
+                                }),
+                                Err(e) => Err(e),
+                            };
+                    }
+                    match result {
+                        Ok(stats) => {
+                            if stats.spots_read == 0 && stats.bytes_transferred == 0 {
+                                eprintln!(
+                                    "{}: outputs already exist, skipped (use --force to re-process)",
+                                    style::header(&stats.accession),
+                                );
+                            } else {
+                                eprintln!(
+                                    "{}: {} spots, {} reads written ({} of {} transferred)",
+                                    style::header(&stats.accession),
+                                    style::count(stats.spots_read),
+                                    style::count(stats.reads_written),
+                                    style::value(format_size(stats.bytes_transferred)),
+                                    style::value(format_size(stats.total_sra_size)),
+                                );
+                            }
+                            if !args.stdout {
+                                for path in &stats.output_files {
+                                    eprintln!("  wrote {}", style::path(path.display()));
+                                }
+                            }
+                            completed_accessions.push(resolved.accession.clone());
+                        }
+                        // Like the ENA path, no `.sra` is left to resume from.
+                        Err(sracha_core::error::Error::Cancelled { .. }) => {
+                            interrupted_accession = Some(resolved.accession.clone());
+                            interrupt_phase = Some(InterruptPhase::Ena);
+                            break;
+                        }
+                        Err(e) if args.fail_fast => return Err(e.into()),
+                        Err(e) => {
+                            report_failure(&resolved.accession, &e);
+                            failed_accessions.push((resolved.accession.clone(), e.to_string()));
+                        }
+                    }
+                    continue;
+                }
+
                 // ---- NCBI path ----------------------------------------------------
                 let handle = pending_downloads
                     .pop_front()
@@ -748,18 +848,13 @@ async fn main() -> Result<()> {
                 // Top up the queue: find the next NCBI-bound index and spawn it.
                 // Done before inspecting the result so a failed accession
                 // doesn't starve the prefetch queue.
-                while next_prefetch_idx < resolved_all.len()
-                    && ena_results[next_prefetch_idx].is_some()
-                {
+                while next_prefetch_idx < resolved_all.len() && no_download[next_prefetch_idx] {
                     next_prefetch_idx += 1;
                 }
                 if next_prefetch_idx < resolved_all.len() && !cancelled.load(Ordering::Relaxed) {
                     pending_downloads.push_back(spawn_download(next_prefetch_idx));
                     next_prefetch_idx += 1;
                 }
-                // Skip trailing ENA indices after the one we just spawned.
-                let _ = i;
-
                 let downloaded = match joined {
                     Ok(Ok(d)) => d,
                     Ok(Err(sracha_core::error::Error::Cancelled { .. })) => {

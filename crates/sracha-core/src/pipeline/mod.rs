@@ -25,8 +25,9 @@ use crate::fastq::{
     output_filename,
 };
 use crate::sdl::ResolvedAccession;
-use crate::vdb::cursor::VdbCursor;
+use crate::vdb::cursor::{CursorOpenOptions, VdbCursor};
 use crate::vdb::kar::KarArchive;
+use crate::vdb::kdb::ColumnData;
 
 /// Output bytes for one (blob, slot) pair, plus the number of records the
 /// buffer holds. Returned from `decode_blob_to_fastq` so the writer can do
@@ -410,10 +411,29 @@ fn decode_and_write(
 ) -> Result<(u64, u64, Vec<PathBuf>)> {
     let file = std::fs::File::open(sra_path)?;
     let mut archive = KarArchive::open(std::io::BufReader::new(file))?;
+    decode_and_write_archive(
+        &mut archive,
+        ColumnData::Local(sra_path),
+        accession,
+        config,
+        is_lite,
+        diag,
+    )
+}
+
+fn decode_and_write_archive<R: std::io::Read + std::io::Seek>(
+    archive: &mut KarArchive<R>,
+    data: ColumnData<'_>,
+    accession: &str,
+    config: &PipelineConfig,
+    is_lite: bool,
+    diag: &IntegrityDiag,
+) -> Result<(u64, u64, Vec<PathBuf>)> {
+    let is_ranged = matches!(data, ColumnData::Ranged);
     // PacBio/Nanopore databases expose their CCS / consensus reads in a
     // CONSENSUS table; fasterq-dump reads it by default in preference to
     // SEQUENCE (`insp_db_type()`). Mirror that so our FASTQ matches.
-    let table = if crate::vdb::cursor::archive_has_consensus_table(&archive) {
+    let table = if crate::vdb::cursor::archive_has_consensus_table(archive) {
         "CONSENSUS"
     } else {
         "SEQUENCE"
@@ -432,13 +452,37 @@ fn decode_and_write(
     // `md/cur`, which every archive carries, so asking first costs one
     // small metadata read and gives every declined platform the same
     // message.
-    if let Some(platform) = crate::vdb::cursor::archive_platform(&mut archive, table)
+    if let Some(platform) = crate::vdb::cursor::archive_platform(archive, table)
         && is_unsupported_platform(&platform)
     {
         return Err(Error::UnsupportedPlatform { platform });
     }
 
-    let cursor = VdbCursor::open_table(&mut archive, sra_path, table)?;
+    let fastq_config = FastqConfig::from(config);
+    let need_names = match fastq_config.seq_defline.as_ref() {
+        None => true,
+        Some(t) => {
+            t.uses_spot_name()
+                || (!fastq_config.fasta
+                    && fastq_config
+                        .qual_defline
+                        .as_ref()
+                        .is_some_and(|q| q.uses_spot_name()))
+        }
+    };
+    let need_spot_group = [&fastq_config.seq_defline, &fastq_config.qual_defline]
+        .into_iter()
+        .flatten()
+        .any(|t| t.uses_spot_group());
+
+    let open_opts = CursorOpenOptions {
+        load_quality: !fastq_config.fasta,
+        load_names: need_names,
+        load_read_filter: fastq_config.read_filter.is_some() || is_lite,
+        load_spot_group: need_spot_group,
+    };
+
+    let mut cursor = VdbCursor::open_table_with_data(archive, data, table, &open_opts)?;
 
     // Detect SRA-lite from actual file: the QUALITY column is absent
     // (classic variant) or the VDB metadata carries the `SOFTWARE/delite`
@@ -463,10 +507,11 @@ fn decode_and_write(
     let spot_range = config.spot_range();
     let windowed = spot_range.is_some();
 
-    // Load Illumina name format templates from skey index.
+    // Load Illumina name format templates from skey index (only when deflines
+    // actually emit spot names).
     let (name_templates, name_spot_starts): (Vec<Vec<u8>>, Vec<i64>) =
-        if cursor.has_illumina_name_parts() {
-            VdbCursor::load_name_templates(&mut archive)
+        if need_names && cursor.has_illumina_name_parts() {
+            VdbCursor::load_name_templates(archive)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -477,8 +522,8 @@ fn decode_and_write(
     // index. Recover one name per spot so default deflines carry the native id
     // (matching fasterq-dump) instead of falling back to the spot number.
     let skey_spot_names: Option<Vec<Vec<u8>>> =
-        if cursor.name_col().is_none() && !cursor.has_illumina_name_parts() {
-            VdbCursor::load_skey_spot_names(&mut archive)
+        if need_names && cursor.name_col().is_none() && !cursor.has_illumina_name_parts() {
+            VdbCursor::load_skey_spot_names(archive)
         } else {
             None
         };
@@ -508,8 +553,6 @@ fn decode_and_write(
     let compress_pool = make_compress_pool(config)?;
 
     tracing::debug!("{accession}: using {num_threads} threads for decode");
-
-    let fastq_config = FastqConfig::from(config);
 
     // Create output directory (not needed for stdout mode).
     if !config.stdout {
@@ -595,6 +638,7 @@ fn decode_and_write(
     // blob 0's page map or, for v1 blobs (no page map), the row_length
     // encoded in the blob header.
     let fixed_spot_len: Option<u32> = if !has_read_len && num_blobs > 0 {
+        cursor.fetch_first_read_blob(archive)?;
         let blob0_info = &cursor.read_col().blobs()[0];
         let blob0_raw = cursor.read_col().read_raw_blob_slice(blob0_info.start_id)?;
         let blob0_id_range = blob0_info.id_range as u64;
@@ -839,7 +883,36 @@ fn decode_and_write(
                 break;
             }
 
-            let batch_end = (blob_idx + batch_size).min(end_blob);
+            let batch_end = if is_ranged {
+                // On HTTP range-backed archives, size each batch to ~500k–1M
+                // spots (capped at 512 blobs) so every S3 Range GET is large
+                // enough to amortize latency (~15–60 MiB) while keeping RSS
+                // small and allowing fast early-stop on SIGPIPE or `-X`.
+                const TARGET_SPOTS_PER_REMOTE_BATCH: u64 = 1_000_000;
+                const MAX_BLOBS_PER_REMOTE_BATCH: usize = 512;
+                let blobs = cursor.read_col().blobs();
+                let mut end = blob_idx;
+                let mut acc_spots = 0u64;
+                while end < end_blob && (end - blob_idx) < MAX_BLOBS_PER_REMOTE_BATCH {
+                    let n = u64::from(blobs[end].id_range);
+                    if end > blob_idx && acc_spots + n > TARGET_SPOTS_PER_REMOTE_BATCH {
+                        break;
+                    }
+                    acc_spots += n;
+                    end += 1;
+                    if acc_spots >= TARGET_SPOTS_PER_REMOTE_BATCH {
+                        break;
+                    }
+                }
+                end.max((blob_idx + 1).min(end_blob))
+            } else {
+                (blob_idx + batch_size).min(end_blob)
+            };
+
+            if is_ranged && let Err(e) = cursor.fetch_batch_windows(archive, blob_idx..batch_end) {
+                let _ = batch_tx.send(vec![Err(e.into())]);
+                break;
+            }
 
             let blob_id_ranges: Vec<u32> = (blob_idx..batch_end)
                 .map(|bi| cursor.read_col().blobs()[bi].id_range)
@@ -1450,6 +1523,171 @@ pub fn run_fastq(
         output_files,
         integrity: diag,
     })
+}
+
+/// The share of a run's spots that `config`'s window selects, when `get`
+/// should read that window over HTTP range requests instead of downloading the
+/// archive. `None` means download as usual.
+///
+/// Streaming needs a bounded window (`-X`) and nothing that wants the archive
+/// on disk. Converting a whole run this way is slower than downloading it, so
+/// windows covering more than half of a run download too. A run whose spot
+/// count is unknown streams, and counts as `1.0` for size estimates.
+pub fn window_stream_share(config: &PipelineConfig, total_spots: Option<u64>) -> Option<f64> {
+    let last = config.max_spot_id?;
+    if config.keep_sra || config.metadata.is_some() {
+        return None;
+    }
+    let first = config.min_spot_id.unwrap_or(1).max(1);
+    let Some(total) = total_spots.filter(|&n| n > 0) else {
+        return Some(1.0);
+    };
+    let spots = last.min(total).saturating_sub(first - 1);
+    let share = spots as f64 / total as f64;
+    (share <= 0.5).then_some(share)
+}
+
+/// `get`'s counterpart to [`download_sra`] + [`decode_sra`] for a spot window:
+/// stream the covering blobs from the preferred mirror and write the outputs.
+///
+/// Skips runs whose completion marker still matches, and writes one after a
+/// successful decode. The archive is never stored, so it is not MD5-checked.
+///
+/// Blocking, like [`run_fastq_remote`].
+pub fn stream_window(
+    resolved: &ResolvedAccession,
+    config: &PipelineConfig,
+) -> Result<PipelineStats> {
+    let accession = &resolved.accession;
+    let acc_dir = config.accession_output_dir(accession);
+    let sra_size = resolved.sra_file.size;
+
+    if !config.force
+        && !config.stdout
+        && let Some(output_files) = check_completion_marker(&acc_dir, accession, config, sra_size)
+    {
+        return Ok(PipelineStats {
+            accession: accession.clone(),
+            spots_read: 0,
+            reads_written: 0,
+            bytes_transferred: 0,
+            total_sra_size: sra_size,
+            output_files,
+            integrity: Arc::new(IntegrityDiag::default()),
+        });
+    }
+
+    let url = &resolved
+        .sra_file
+        .preferred_mirror()
+        .ok_or_else(|| Error::Pipeline(format!("{accession}: no download mirror")))?
+        .url;
+    let (stats, transfer, _) = match run_fastq_remote(url, accession, config) {
+        Ok(v) => v,
+        Err(Error::Cancelled { output_files }) => {
+            for path in &output_files {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(Error::Cancelled { output_files });
+        }
+        Err(e) => return Err(e),
+    };
+
+    if !config.stdout
+        && let Err(e) = write_completion_marker(
+            &acc_dir,
+            accession,
+            None,
+            sra_size,
+            config,
+            &stats.output_files,
+        )
+    {
+        tracing::warn!("{accession}: failed to write completion marker: {e}");
+    }
+
+    Ok(PipelineStats {
+        accession: accession.clone(),
+        spots_read: stats.spots_read,
+        reads_written: stats.reads_written,
+        bytes_transferred: transfer.bytes_fetched(),
+        total_sra_size: sra_size,
+        output_files: stats.output_files,
+        integrity: stats.integrity,
+    })
+}
+
+/// Convert a remote SRA archive directly to FASTQ over HTTP byte-range
+/// requests without downloading the full `.sra` file.
+///
+/// Reads only the KAR header/TOC, column indexes, and the blobs covering
+/// `config.spot_range()` (or streams batch-by-batch when unbounded, stopping
+/// early on downstream `BrokenPipe`/`SIGPIPE`). Returns `(FastqStats,
+/// TransferStats, archive_size_bytes)`.
+///
+/// Blocking — call from `tokio::task::spawn_blocking` inside async contexts.
+pub fn run_fastq_remote(
+    url: &str,
+    accession: &str,
+    config: &PipelineConfig,
+) -> Result<(FastqStats, crate::remote::TransferStats, u64)> {
+    let acc = accession.to_string();
+
+    if let Some((first, last)) = config.spot_range()
+        && first > last
+    {
+        return Err(Error::Pipeline(format!(
+            "{acc}: --min-spot-id ({first}) is greater than --max-spot-id ({last})"
+        )));
+    }
+
+    let transfer = crate::remote::TransferStats::default();
+    let reader =
+        crate::remote::HttpRangeReader::with_stats(url, transfer.clone()).map_err(Error::Io)?;
+    let archive_size = reader.len();
+    let mut archive = KarArchive::open(reader)?;
+
+    let diag = Arc::new(IntegrityDiag::default());
+    let decoded =
+        decode_and_write_archive(&mut archive, ColumnData::Ranged, &acc, config, false, &diag);
+    let (spots_read, reads_written, output_files) = match decoded {
+        // The VDB hint points at `sracha fastq`, which is what the caller is
+        // already running; only a downloaded file takes the cSRA path.
+        Err(Error::Vdb(sracha_vdb::Error::UnsupportedFormat { format, .. })) => {
+            return Err(Error::CsraUnsupported {
+                message: format!(
+                    "{format}. --min-spot-id/--max-spot-id are not supported for \
+                     reference-compressed (cSRA) runs"
+                ),
+                accession: acc,
+            });
+        }
+        Err(e) => return Err(wrap_blob_integrity(&acc, e)),
+        Ok(v) => v,
+    };
+
+    finish_decode(
+        &acc,
+        config,
+        spots_read,
+        reads_written,
+        &output_files,
+        &diag,
+        None,
+        archive_size,
+    )?;
+
+    Ok((
+        FastqStats {
+            accession: acc,
+            spots_read,
+            reads_written,
+            output_files,
+            integrity: diag,
+        },
+        transfer,
+        archive_size,
+    ))
 }
 
 /// Blobs overlapping the 1-based inclusive spot window `first..=last`.
@@ -2767,6 +3005,33 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    #[test]
+    fn window_stream_share_picks_small_bounded_windows() {
+        let cfg = |min, max| PipelineConfig {
+            min_spot_id: min,
+            max_spot_id: max,
+            ..Default::default()
+        };
+        assert_eq!(
+            window_stream_share(&cfg(None, Some(100)), Some(1000)),
+            Some(0.1)
+        );
+        assert_eq!(
+            window_stream_share(&cfg(Some(901), Some(5000)), Some(1000)),
+            Some(0.1)
+        );
+        assert_eq!(window_stream_share(&cfg(None, Some(100)), None), Some(1.0));
+        // No upper bound, or most of the run: download instead.
+        assert_eq!(window_stream_share(&cfg(Some(10), None), Some(1000)), None);
+        assert_eq!(window_stream_share(&cfg(None, Some(501)), Some(1000)), None);
+        // Options that need the archive on disk.
+        let keep = PipelineConfig {
+            keep_sra: true,
+            ..cfg(None, Some(100))
+        };
+        assert_eq!(window_stream_share(&keep, Some(1000)), None);
+    }
+
     // validate_blob_ranges
     // -----------------------------------------------------------------------
 
