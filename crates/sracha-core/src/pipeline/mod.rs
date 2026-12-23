@@ -1525,6 +1525,98 @@ pub fn run_fastq(
     })
 }
 
+/// The share of a run's spots that `config`'s window selects, when `get`
+/// should read that window over HTTP range requests instead of downloading the
+/// archive. `None` means download as usual.
+///
+/// Streaming needs a bounded window (`-X`) and nothing that wants the archive
+/// on disk. Converting a whole run this way is slower than downloading it, so
+/// windows covering more than half of a run download too. A run whose spot
+/// count is unknown streams, and counts as `1.0` for size estimates.
+pub fn window_stream_share(config: &PipelineConfig, total_spots: Option<u64>) -> Option<f64> {
+    let last = config.max_spot_id?;
+    if config.keep_sra || config.metadata.is_some() {
+        return None;
+    }
+    let first = config.min_spot_id.unwrap_or(1).max(1);
+    let Some(total) = total_spots.filter(|&n| n > 0) else {
+        return Some(1.0);
+    };
+    let spots = last.min(total).saturating_sub(first - 1);
+    let share = spots as f64 / total as f64;
+    (share <= 0.5).then_some(share)
+}
+
+/// `get`'s counterpart to [`download_sra`] + [`decode_sra`] for a spot window:
+/// stream the covering blobs from the preferred mirror and write the outputs.
+///
+/// Skips runs whose completion marker still matches, and writes one after a
+/// successful decode. The archive is never stored, so it is not MD5-checked.
+///
+/// Blocking, like [`run_fastq_remote`].
+pub fn stream_window(
+    resolved: &ResolvedAccession,
+    config: &PipelineConfig,
+) -> Result<PipelineStats> {
+    let accession = &resolved.accession;
+    let acc_dir = config.accession_output_dir(accession);
+    let sra_size = resolved.sra_file.size;
+
+    if !config.force
+        && !config.stdout
+        && let Some(output_files) = check_completion_marker(&acc_dir, accession, config, sra_size)
+    {
+        return Ok(PipelineStats {
+            accession: accession.clone(),
+            spots_read: 0,
+            reads_written: 0,
+            bytes_transferred: 0,
+            total_sra_size: sra_size,
+            output_files,
+            integrity: Arc::new(IntegrityDiag::default()),
+        });
+    }
+
+    let url = &resolved
+        .sra_file
+        .preferred_mirror()
+        .ok_or_else(|| Error::Pipeline(format!("{accession}: no download mirror")))?
+        .url;
+    let (stats, transfer, _) = match run_fastq_remote(url, accession, config) {
+        Ok(v) => v,
+        Err(Error::Cancelled { output_files }) => {
+            for path in &output_files {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(Error::Cancelled { output_files });
+        }
+        Err(e) => return Err(e),
+    };
+
+    if !config.stdout
+        && let Err(e) = write_completion_marker(
+            &acc_dir,
+            accession,
+            None,
+            sra_size,
+            config,
+            &stats.output_files,
+        )
+    {
+        tracing::warn!("{accession}: failed to write completion marker: {e}");
+    }
+
+    Ok(PipelineStats {
+        accession: accession.clone(),
+        spots_read: stats.spots_read,
+        reads_written: stats.reads_written,
+        bytes_transferred: transfer.bytes_fetched(),
+        total_sra_size: sra_size,
+        output_files: stats.output_files,
+        integrity: stats.integrity,
+    })
+}
+
 /// Convert a remote SRA archive directly to FASTQ over HTTP byte-range
 /// requests without downloading the full `.sra` file.
 ///
@@ -1564,8 +1656,8 @@ pub fn run_fastq_remote(
         Err(Error::Vdb(sracha_vdb::Error::UnsupportedFormat { format, .. })) => {
             return Err(Error::CsraUnsupported {
                 message: format!(
-                    "{format}. Remote streaming can't decode this; download and \
-                     convert it instead with `sracha get {acc}`"
+                    "{format}. --min-spot-id/--max-spot-id are not supported for \
+                     reference-compressed (cSRA) runs"
                 ),
                 accession: acc,
             });
@@ -2913,6 +3005,33 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    #[test]
+    fn window_stream_share_picks_small_bounded_windows() {
+        let cfg = |min, max| PipelineConfig {
+            min_spot_id: min,
+            max_spot_id: max,
+            ..Default::default()
+        };
+        assert_eq!(
+            window_stream_share(&cfg(None, Some(100)), Some(1000)),
+            Some(0.1)
+        );
+        assert_eq!(
+            window_stream_share(&cfg(Some(901), Some(5000)), Some(1000)),
+            Some(0.1)
+        );
+        assert_eq!(window_stream_share(&cfg(None, Some(100)), None), Some(1.0));
+        // No upper bound, or most of the run: download instead.
+        assert_eq!(window_stream_share(&cfg(Some(10), None), Some(1000)), None);
+        assert_eq!(window_stream_share(&cfg(None, Some(501)), Some(1000)), None);
+        // Options that need the archive on disk.
+        let keep = PipelineConfig {
+            keep_sra: true,
+            ..cfg(None, Some(100))
+        };
+        assert_eq!(window_stream_share(&keep, Some(1000)), None);
+    }
+
     // validate_blob_ranges
     // -----------------------------------------------------------------------
 

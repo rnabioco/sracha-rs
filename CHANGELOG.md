@@ -4,6 +4,12 @@
 
 ### Features
 
+- `sracha get -X <N>` reads only the blobs covering the spot window over HTTP
+  range requests instead of downloading the whole archive, so sampling the
+  start of a large run takes seconds. Windows over half of a run, and
+  `--keep-sra` or `--metadata`, download as before. Streamed data is not
+  MD5-checked ([#241]).
+
 - `sracha get --ena-only` downloads ENA's FASTQ files or fails, without ever
   falling back to NCBI ([#245]).
 

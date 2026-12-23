@@ -86,6 +86,8 @@ sracha get [OPTIONS] [ACCESSION]...
 | `--metadata <FORMAT>` | | Write a `<accession>.metadata.{tsv,json}` sidecar alongside each FASTQ output, capturing BioSample/SAMN, Sample/SRS, BioProject, library strategy/source/selection/layout, instrument, experiment, study, scientific name, tax id, bases, and release dates from the EUtils RunInfo CSV. Values: `tsv`, `json`, `both`. In TSV, tabs/newlines inside values become spaces and list columns (`avg_read_len`) are `;`-joined, as in `--dry-run` and `info` |
 | `-Z, --stdout` | | Write to stdout (stream interleaved FASTQ, auto-delete temp SRA) |
 
+With `-X`, `get` reads only the parts of the archive that cover the spot window, using HTTP range requests, so sampling the start of a large run takes seconds. It downloads the whole archive as usual when the window covers more than half of the run, or with `--keep-sra` or `--metadata`. Streamed data is not checked against the archive's MD5, since the full file is never fetched.
+
 **Compression**
 
 | Option | Default | Description |

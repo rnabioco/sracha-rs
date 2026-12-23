@@ -2075,3 +2075,48 @@ fn spot_window_matches_slice_of_full_output() {
         assert_eq!(read_outputs(&win.output_files), expected, "{split}");
     }
 }
+
+/// A spot window read over HTTP range requests decodes to the same bytes as
+/// the same window of the downloaded archive.
+#[test]
+#[ignore = "network: reads from NCBI's public S3 bucket"]
+fn remote_spot_window_matches_local_decode() {
+    use sracha_core::fastq::CompressionMode;
+    use sracha_core::pipeline::{PipelineConfig, run_fastq, run_fastq_remote};
+
+    let url = "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR28588231/SRR28588231";
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("SRR28588231.sra");
+    let body = reqwest::blocking::get(url).unwrap().bytes().unwrap();
+    std::fs::write(&local, &body).unwrap();
+
+    let decode = |out: &str, remote: bool| {
+        let config = PipelineConfig {
+            output_dir: dir.path().join(out),
+            compression: CompressionMode::None,
+            min_spot_id: Some(5),
+            max_spot_id: Some(50),
+            progress: false,
+            ..Default::default()
+        };
+        let files = if remote {
+            run_fastq_remote(url, "SRR28588231", &config)
+                .unwrap()
+                .0
+                .output_files
+        } else {
+            run_fastq(&local, Some("SRR28588231"), &config)
+                .unwrap()
+                .output_files
+        };
+        let mut contents: Vec<_> = files
+            .iter()
+            .map(|p| (p.file_name().unwrap().to_owned(), std::fs::read(p).unwrap()))
+            .collect();
+        contents.sort();
+        assert!(!contents.is_empty());
+        contents
+    };
+
+    assert_eq!(decode("remote", true), decode("local", false));
+}
