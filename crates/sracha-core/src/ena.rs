@@ -86,7 +86,18 @@ async fn http_get_with_retry(
     url: &str,
 ) -> std::result::Result<reqwest::Response, reqwest::Error> {
     for attempt in 0..=MAX_API_RETRIES {
-        let resp = client.get(url).send().await?;
+        let resp = match client.get(url).send().await {
+            Ok(resp) => resp,
+            Err(e) if attempt < MAX_API_RETRIES => {
+                tracing::info!(
+                    "ENA request failed ({e}), retry {}/{MAX_API_RETRIES}",
+                    attempt + 1
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let status = resp.status();
 
         if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
@@ -325,6 +336,23 @@ pub async fn resolve_ena_many(
     out
 }
 
+/// Every run ENA lists under `accession` (a run, or anything that expands to
+/// runs), paired with its FASTQ files, or `None` when ENA has no usable FASTQ
+/// for it. Unlike [`resolve_ena_project`], no run is dropped.
+pub async fn resolve_ena_runs(
+    client: &reqwest::Client,
+    accession: &str,
+) -> Result<Vec<(String, Option<EnaResolved>)>> {
+    Ok(keep_every_run(fetch_rows(client, accession).await?))
+}
+
+fn keep_every_run(rows: Vec<FilereportRow>) -> Vec<(String, Option<EnaResolved>)> {
+    rows.into_iter()
+        .filter(|row| !row.run_accession.is_empty())
+        .map(|row| (row.run_accession.clone(), row_to_resolved(row)))
+        .collect()
+}
+
 /// Resolve a project/study accession to all its runs via the same filereport
 /// endpoint. Accepts PRJEB/PRJNA/ERP/SRP/DRP.
 ///
@@ -341,6 +369,22 @@ pub async fn resolve_ena_project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_every_run_reports_runs_without_fastq() {
+        let row = |run: &str, ftp: &str| FilereportRow {
+            run_accession: run.into(),
+            fastq_ftp: ftp.into(),
+            fastq_md5: if ftp.is_empty() { "" } else { "abc" }.into(),
+            fastq_bytes: if ftp.is_empty() { "" } else { "1" }.into(),
+        };
+        let runs = keep_every_run(vec![row("SRR1", "host/SRR1.fastq.gz"), row("SRR2", "")]);
+        let got: Vec<_> = runs
+            .iter()
+            .map(|(run, r)| (run.as_str(), r.is_some()))
+            .collect();
+        assert_eq!(got, [("SRR1", true), ("SRR2", false)]);
+    }
 
     #[test]
     fn ftp_to_https_rewrites_scheme() {

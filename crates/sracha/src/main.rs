@@ -1,4 +1,5 @@
 mod cli;
+mod ena_only;
 mod progress;
 mod style;
 mod vdb_cmd;
@@ -373,6 +374,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Get(args) => {
+            if args.ena_only {
+                return ena_only::run(&args).await;
+            }
+
             let split_mode =
                 cli::resolve_split_mode(args.split, args.stdout).map_err(|e| anyhow::anyhow!(e))?;
 
