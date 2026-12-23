@@ -1525,27 +1525,6 @@ pub fn run_fastq(
     })
 }
 
-/// Derive a clean accession label from an HTTP(S) SRA archive URL.
-///
-/// Strips query parameters, takes the final non-empty path segment, and removes
-/// common `.sra` / `.lite.1` / `.1` extensions.
-pub fn accession_from_url(url: &str) -> String {
-    let without_query = url.split('?').next().unwrap_or(url);
-    let seg = without_query
-        .rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or("unknown");
-    let stripped = [".sralite.1", ".lite.1", ".sralite", ".sra", ".1"]
-        .iter()
-        .find_map(|suffix| seg.strip_suffix(suffix))
-        .unwrap_or(seg);
-    if stripped.is_empty() {
-        "unknown".to_string()
-    } else {
-        stripped.to_string()
-    }
-}
-
 /// Convert a remote SRA archive directly to FASTQ over HTTP byte-range
 /// requests without downloading the full `.sra` file.
 ///
@@ -1557,12 +1536,10 @@ pub fn accession_from_url(url: &str) -> String {
 /// Blocking — call from `tokio::task::spawn_blocking` inside async contexts.
 pub fn run_fastq_remote(
     url: &str,
-    accession: Option<&str>,
+    accession: &str,
     config: &PipelineConfig,
 ) -> Result<(FastqStats, crate::remote::TransferStats, u64)> {
-    let acc = accession
-        .map(String::from)
-        .unwrap_or_else(|| accession_from_url(url));
+    let acc = accession.to_string();
 
     if let Some((first, last)) = config.spot_range()
         && first > last
@@ -2936,19 +2913,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    #[test]
-    fn accession_from_url_strips_archive_suffixes() {
-        for url in [
-            "https://example.org/sra/SRR000001/SRR000001",
-            "https://example.org/SRR000001.sra?sig=abc",
-            "https://example.org/SRR000001.1",
-            "https://example.org/SRR000001.lite.1",
-            "https://example.org/SRR000001.sralite.1",
-        ] {
-            assert_eq!(accession_from_url(url), "SRR000001", "{url}");
-        }
-    }
-
     // validate_blob_ranges
     // -----------------------------------------------------------------------
 

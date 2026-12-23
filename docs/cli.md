@@ -172,11 +172,7 @@ sracha fastq [OPTIONS] <INPUT>...
 
 | Argument | Description |
 |----------|-------------|
-| `INPUT` | Local `.sra` file path(s) (from `sracha fetch`), or `https://`, `http://` or `s3://` URL(s) of an SRA archive |
-
-A URL input is converted over HTTP range requests, without saving the `.sra`
-file. The download is not checked against an MD5, and aligned cSRA has to be
-downloaded first (`sracha get`).
+| `INPUT` | Local `.sra` file path(s) (from `sracha fetch`) |
 
 ### Options
 
