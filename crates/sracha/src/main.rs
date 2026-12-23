@@ -411,12 +411,15 @@ async fn main() -> Result<()> {
                 && !args.fasta
                 && !args.stdout
                 && args.min_spot_id.is_none()
-                && args.max_spot_id.is_none();
+                && args.max_spot_id.is_none()
+                // ENA's FASTQ carries no READ_FILTER values to select on.
+                && args.read_filter.is_none();
 
             if args.prefer_ena && !ena_compatible {
                 tracing::info!(
                     "--prefer-ena requested but output config is incompatible \
-                     (needs gzip + split-3/split-files + no-fasta + no-stdout); \
+                     (needs gzip + split-3/split-files + no-fasta + no-stdout + no spot window \
+                     or read filter); \
                      falling back to NCBI pipeline"
                 );
             }

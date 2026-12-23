@@ -19,7 +19,10 @@ const COL_QUALITY: &str = "QUALITY";
 const COL_QUALITY_ALT: &str = "ORIGINAL_QUALITY";
 const COL_READ_LEN: &str = "READ_LEN";
 const COL_READ_TYPE: &str = "READ_TYPE";
-const COL_READ_FILTER: &str = "READ_FILTER";
+/// `READ_FILTER` is stored physically as `RD_FILTER`; the schema-level name is
+/// kept as a fallback.
+pub(crate) const COL_RD_FILTER: &str = "RD_FILTER";
+pub(crate) const COL_READ_FILTER: &str = "READ_FILTER";
 const COL_NAME: &str = "NAME";
 const COL_SPOT_NAME: &str = "SPOT_NAME";
 const COL_SPOT_GROUP: &str = "SPOT_GROUP";
@@ -139,12 +142,9 @@ impl VdbCursor {
             sra_path,
         )
         .ok();
-        let read_filter_col = ColumnReader::open(
-            archive,
-            &format!("{seq_col_base}/{COL_READ_FILTER}"),
-            sra_path,
-        )
-        .ok();
+        let read_filter_col = [COL_RD_FILTER, COL_READ_FILTER].iter().find_map(|name| {
+            ColumnReader::open(archive, &format!("{seq_col_base}/{name}"), sra_path).ok()
+        });
         // NAME column: try NAME first, then SPOT_NAME.
         let name_col = ColumnReader::open(archive, &format!("{seq_col_base}/{COL_NAME}"), sra_path)
             .or_else(|_| {

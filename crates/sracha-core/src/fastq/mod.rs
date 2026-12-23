@@ -899,6 +899,7 @@ struct SegmentSpan {
 fn filter_spans(
     read_lengths: &[u32],
     read_types: &[u8],
+    read_filter: &[u8],
     seq_len: usize,
     qual_len: usize,
     config: &FastqConfig,
@@ -934,6 +935,14 @@ fn filter_spans(
             continue;
         }
 
+        // Filter: keep only reads with the requested READ_FILTER value
+        // (`--read-filter`); a run without the column counts as `pass`.
+        if let Some(want) = config.read_filter
+            && read_filter.get(i).copied().unwrap_or(0) != want.code()
+        {
+            continue;
+        }
+
         // Filter: skip reads shorter than the minimum length.
         if let Some(min_len) = config.min_read_len
             && (rlen as u32) < min_len
@@ -959,6 +968,7 @@ fn filter_spot_segments<'a>(spot: &'a SpotRecord, config: &FastqConfig) -> Vec<R
     filter_spans(
         &spot.read_lengths,
         &spot.read_types,
+        &spot.read_filter,
         spot.sequence.len(),
         spot.quality.len(),
         config,
@@ -987,6 +997,8 @@ pub struct SpotParts<'a> {
     pub quality: &'a [u8],
     pub read_lengths: &'a [u32],
     pub read_types: &'a [u8],
+    /// Per-read `READ_FILTER` values; empty means every read is `pass`.
+    pub read_filter: &'a [u8],
 }
 
 /// Accumulated record bytes for one output slot.
@@ -1034,6 +1046,7 @@ pub fn append_spot(out: &mut SlotBufs, spot: &SpotParts<'_>, run_name: &str, con
     filter_spans(
         spot.read_lengths,
         spot.read_types,
+        spot.read_filter,
         spot.sequence.len(),
         spot.quality.len(),
         config,
@@ -1221,6 +1234,24 @@ mod tests {
 
     /// Build a paired-read spot (two biological reads concatenated).
     #[test]
+    fn read_filter_keeps_only_matching_reads() {
+        let kept = |want, filters: &[u8]| {
+            let cfg = FastqConfig {
+                read_filter: Some(want),
+                ..FastqConfig::default()
+            };
+            let mut spans = Vec::new();
+            filter_spans(&[2, 2], &[1, 1], filters, 4, 4, &cfg, &mut spans);
+            spans.iter().map(|s| s.mate_idx).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(ReadFilter::Pass, &[0, 1]), [1]);
+        assert_eq!(kept(ReadFilter::Reject, &[0, 1]), [2]);
+        // No column: every read counts as `pass`.
+        assert_eq!(kept(ReadFilter::Pass, &[]), [1, 2]);
+        assert!(kept(ReadFilter::Reject, &[]).is_empty());
+    }
+
+    #[test]
     fn append_spot_matches_format_spot() {
         let mut spot = paired_read_spot(b"7", b"AACC", b"IIII", b"GGTTA", b"?????");
         spot.read_lengths.push(0);
@@ -1257,6 +1288,7 @@ mod tests {
                         quality: &spot.quality,
                         read_lengths: &spot.read_lengths,
                         read_types: &spot.read_types,
+                        read_filter: &spot.read_filter,
                     },
                     "RUN",
                     &cfg,

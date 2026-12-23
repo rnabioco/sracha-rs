@@ -218,6 +218,9 @@ pub struct CsraShared {
     /// [`CsraCursor::linkage_group`] can serve them. Off by default: runs
     /// that never ask for the barcode read neither column.
     pub linkage_group: bool,
+    /// Open `RD_FILTER` so spots carry per-read `READ_FILTER` values. Off by
+    /// default: only `--read-filter` needs them.
+    pub read_filter: bool,
 }
 
 pub struct CsraCursor {
@@ -231,6 +234,9 @@ pub struct CsraCursor {
     primary_alignment_id: CachedColumn,
     read_len: ReadLens,
     read_type: CachedColumn,
+    /// Per-read `READ_FILTER`. Only opened when requested via
+    /// [`CsraShared::read_filter`], and absent on some archives.
+    read_filter: Option<CachedColumn>,
     quality: CachedColumn,
     /// `CMP_LINKAGE_GROUP`: the linkage group of spots with no alignment
     /// (their `PRIMARY_ALIGNMENT.LINKAGE_GROUP` row does not exist). Only
@@ -276,6 +282,8 @@ pub struct SpotScratch {
     pub read_lens: Vec<u32>,
     /// Per-read INSDC `xread_type` bytes.
     pub read_types: Vec<u8>,
+    /// Per-read `READ_FILTER` values; empty (all `pass`) unless requested.
+    pub read_filter: Vec<u8>,
     align_ids: Vec<i64>,
     cmp_read: Vec<u8>,
     altmask: Vec<u8>,
@@ -375,6 +383,16 @@ impl CsraCursor {
             ),
         };
         let read_type = open_col(main, "READ_TYPE")?;
+        let want_filter = shared.is_some_and(|s| s.read_filter);
+        let read_filter = if want_filter {
+            [crate::cursor::COL_RD_FILTER, crate::cursor::COL_READ_FILTER]
+                .into_iter()
+                .find(|name| archive_has_seq_column(main, &col_base, name))
+                .map(|name| open_col(main, name))
+                .transpose()?
+        } else {
+            None
+        };
         // Same QUALITY/ORIGINAL_QUALITY duality the plain cursor handles
         // (see `cursor.rs`); bam-load-produced cSRA often has only the
         // latter.
@@ -449,6 +467,7 @@ impl CsraCursor {
             read_len,
             read_type: CachedColumn::new(read_type, ColumnKind::Zip)
                 .labelled(ColLabel::SeqReadType),
+            read_filter: read_filter.map(|c| CachedColumn::new(c, ColumnKind::Zip)),
             quality: CachedColumn::new(quality, ColumnKind::Zip).labelled(ColLabel::SeqQuality),
             cmp_linkage_group: cmp_linkage_group.map(|c| CachedColumn::new(c, ColumnKind::Zip)),
             alignment,
@@ -577,6 +596,10 @@ impl CsraCursor {
         self.read_len.row_into(row_id, &mut sc.read_lens)?;
         self.read_type
             .read_byte_row_into(row_id, &mut sc.read_types)?;
+        sc.read_filter.clear();
+        if let Some(c) = &self.read_filter {
+            c.read_byte_row_into(row_id, &mut sc.read_filter)?;
+        }
         sc.cmp_read.clear();
         if let Some(c) = &self.cmp_read {
             c.append_2na_range(row_id, 0, usize::MAX, &mut sc.cmp_read)?;

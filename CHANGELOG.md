@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `--read-filter` had no effect: archives store the column as `RD_FILTER`, and
+  the aligned cSRA path did not read it at all, so `pass` kept every read and
+  the other values kept none. SRA-lite reject quality depends on the same
+  column. `get --prefer-ena --read-filter` now uses the NCBI path, since ENA's
+  FASTQ has no filter values.
+
 ## 0.12.0 (2026-12-09)
 
 ### Features
