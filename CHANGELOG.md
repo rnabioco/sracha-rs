@@ -7,13 +7,11 @@
 - `sracha get --ena-only` downloads ENA's FASTQ files or fails, without ever
   falling back to NCBI ([#245]).
 
-### Thanks
+### Performance
 
-- @Alexandra2022kzn ([#245])
-
-[#245]: https://github.com/rnabioco/sracha-rs/issues/245
-
-## Unreleased
+- Aligned cSRA decode is several times faster on larger runs: each batch of
+  alignment rows is now read in alignment-id order, and `--fasta` skips the
+  quality column ([#241]).
 
 ### Fixes
 
@@ -22,6 +20,14 @@
   the other values kept none. SRA-lite reject quality depends on the same
   column. `get --prefer-ena --read-filter` now uses the NCBI path, since ENA's
   FASTQ has no filter values.
+
+### Thanks
+
+- @Alexandra2022kzn ([#245])
+- @koensci ([#241])
+
+[#245]: https://github.com/rnabioco/sracha-rs/issues/245
+[#241]: https://github.com/rnabioco/sracha-rs/pull/241
 
 ## 0.12.0 (2026-12-09)
 
