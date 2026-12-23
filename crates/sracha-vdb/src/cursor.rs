@@ -199,9 +199,12 @@ impl VdbCursor {
         let archive_has_quality = has_qual_entry || has_qual_alt_entry;
 
         // Optional columns — open each only when needed and present in TOC.
-        // Try QUALITY first, then ORIGINAL_QUALITY as fallback. Skip for
-        // SRA-Lite or when the caller asked to omit quality (e.g. --fasta).
-        let (quality_col, quality_col_name) = if opts.load_quality && !is_sra_lite {
+        // Try QUALITY first, then ORIGINAL_QUALITY as fallback. Skip when the
+        // caller asked to omit quality (e.g. --fasta), and for SRA-Lite over
+        // the network, where the stored placeholder would cost a transfer.
+        // Local SRA-Lite cursors still open it so `info` can list the column.
+        let skip_lite_quality = is_sra_lite && matches!(data, ColumnData::Ranged);
+        let (quality_col, quality_col_name) = if opts.load_quality && !skip_lite_quality {
             if let Ok(c) = ColumnReader::open_windowed(
                 archive,
                 &format!("{seq_col_base}/{COL_QUALITY}"),

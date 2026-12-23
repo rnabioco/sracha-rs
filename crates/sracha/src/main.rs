@@ -288,6 +288,8 @@ async fn main() -> Result<()> {
 
             // Inputs skipped because sracha can't reconstruct their cSRA.
             let mut fastq_skipped: Vec<String> = Vec::new();
+            // Remote inputs that have to be downloaded before decoding.
+            let mut not_streamed: Vec<String> = Vec::new();
             for input in &args.inputs {
                 let remote_url: Option<String> =
                     if input.starts_with("http://") || input.starts_with("https://") {
@@ -315,9 +317,8 @@ async fn main() -> Result<()> {
                     let (stats, transfer, archive_size) = match res {
                         Ok(v) => v,
                         Err(sracha_core::error::Error::CsraUnsupported { accession, message }) => {
-                            let client = sracha_core::http::default_client();
-                            suggest_ena_fallback(&client, &accession, &message).await;
-                            fastq_skipped.push(accession);
+                            eprintln!("skipped: {}: {message}", style::header(&accession));
+                            not_streamed.push(accession);
                             continue;
                         }
                         Err(e) => return Err(e.into()),
@@ -411,6 +412,14 @@ async fn main() -> Result<()> {
                         eprintln!("  wrote {}", style::path(path.display()));
                     }
                 }
+            }
+
+            if !not_streamed.is_empty() {
+                anyhow::bail!(
+                    "{} remote input(s) skipped: {} (see the per-input messages above)",
+                    not_streamed.len(),
+                    not_streamed.join(", "),
+                );
             }
 
             if !fastq_skipped.is_empty() {

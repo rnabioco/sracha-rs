@@ -1535,10 +1535,9 @@ pub fn accession_from_url(url: &str) -> String {
         .rsplit('/')
         .find(|s| !s.is_empty())
         .unwrap_or("unknown");
-    let stripped = seg
-        .strip_suffix(".sra")
-        .or_else(|| seg.strip_suffix(".lite.1"))
-        .or_else(|| seg.strip_suffix(".1"))
+    let stripped = [".sralite.1", ".lite.1", ".sralite", ".sra", ".1"]
+        .iter()
+        .find_map(|suffix| seg.strip_suffix(suffix))
         .unwrap_or(seg);
     if stripped.is_empty() {
         "unknown".to_string()
@@ -1583,10 +1582,15 @@ pub fn run_fastq_remote(
     let decoded =
         decode_and_write_archive(&mut archive, ColumnData::Ranged, &acc, config, false, &diag);
     let (spots_read, reads_written, output_files) = match decoded {
-        Err(Error::Vdb(sracha_vdb::Error::UnsupportedFormat { format, hint })) => {
+        // The VDB hint points at `sracha fastq`, which is what the caller is
+        // already running; only a downloaded file takes the cSRA path.
+        Err(Error::Vdb(sracha_vdb::Error::UnsupportedFormat { format, .. })) => {
             return Err(Error::CsraUnsupported {
+                message: format!(
+                    "{format}. Remote streaming can't decode this; download and \
+                     convert it instead with `sracha get {acc}`"
+                ),
                 accession: acc,
-                message: format!("{format} \u{2014} {hint}"),
             });
         }
         Err(e) => return Err(wrap_blob_integrity(&acc, e)),
@@ -2932,6 +2936,19 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    #[test]
+    fn accession_from_url_strips_archive_suffixes() {
+        for url in [
+            "https://example.org/sra/SRR000001/SRR000001",
+            "https://example.org/SRR000001.sra?sig=abc",
+            "https://example.org/SRR000001.1",
+            "https://example.org/SRR000001.lite.1",
+            "https://example.org/SRR000001.sralite.1",
+        ] {
+            assert_eq!(accession_from_url(url), "SRR000001", "{url}");
+        }
+    }
+
     // validate_blob_ranges
     // -----------------------------------------------------------------------
 
