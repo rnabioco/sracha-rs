@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 (2026-12-23)
 
 ### Features
 
@@ -9,7 +9,6 @@
   start of a large run takes seconds. Windows over half of a run, and
   `--keep-sra` or `--metadata`, download as before. Streamed data is not
   MD5-checked ([#241]).
-
 - `sracha get --ena-only` downloads ENA's FASTQ files or fails, without ever
   falling back to NCBI ([#245]).
 
