@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::inspect;
 use crate::kar::KarArchive;
 use crate::kdb::ColumnReader;
-use crate::refseq::{BASE_N, RefSeqReaders, RefSeqStore};
+use crate::refseq::{BASE_N, RefSeqObject, RefSeqReaders, RefSeqStore};
 
 /// BAM-load's standard chunk size. REFERENCE rows each hold up to this many
 /// bases (last chunk of a reference may be shorter, recorded in SEQ_LEN).
@@ -47,11 +47,14 @@ pub struct ReferenceCursor {
     /// Absent when the run stores no reference bases at all.
     cmp_read: Option<CachedColumn>,
     /// The chunk layout, held in full (see [`ReferenceLayout`]). Shared:
-    /// decode builds a cursor per chunk, and re-reading this each time
+    /// each decode worker builds a cursor, and re-reading this each time
     /// costs far more than the lookups it saves.
     layout: Arc<ReferenceLayout>,
     /// Locally-materialised refseq objects, when the caller supplied them.
     external: Option<RefSeqReaders>,
+    /// Direct O(1) lookup from `ReferenceLayout.seq_id` index to `RefSeqObject`,
+    /// avoiding a `HashMap<String, _>` lookup on every aligned read.
+    external_by_idx: Vec<Option<Arc<RefSeqObject>>>,
     max_seq_len: u32,
     first_row: i64,
     row_count: u64,
@@ -146,10 +149,20 @@ impl ReferenceCursor {
         let (max_seq_len, source) = resolve_max_seq_len(col_value, derived);
         tracing::debug!("REFERENCE MAX_SEQ_LEN = {max_seq_len} (source: {source})");
 
+        let external_by_idx = match &external {
+            Some(ext) => layout
+                .seq_id_names
+                .iter()
+                .map(|name| ext.get_object(name))
+                .collect(),
+            None => Vec::new(),
+        };
+
         Ok(Self {
             cmp_read,
             layout,
             external,
+            external_by_idx,
             max_seq_len,
             first_row,
             row_count,
@@ -172,14 +185,28 @@ impl ReferenceCursor {
     /// position `global_ref_start`, as 4na-bin bytes (one nibble per byte,
     /// low nibble populated). Spans chunk boundaries as needed. Adjacent
     /// spans touching the same REFERENCE blob skip re-decode entirely via
-    /// `CachedColumn`.
+    /// the per-column blob cache.
     pub fn fetch_span(&self, global_ref_start: u64, ref_len: u32) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(ref_len as usize);
+        self.fetch_span_into(global_ref_start, ref_len, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`fetch_span`](Self::fetch_span) into caller-owned reusable buffers,
+    /// avoiding per-read heap allocations.
+    pub fn fetch_span_into(
+        &self,
+        global_ref_start: u64,
+        ref_len: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let (first_chunk_row, mut offset_in_chunk) =
             plan_span_start(global_ref_start, self.max_seq_len);
         let mut remaining = ref_len as usize;
         let mut chunk_row = first_chunk_row;
 
-        let mut out = Vec::with_capacity(ref_len as usize);
+        out.clear();
+        out.reserve(ref_len as usize);
         let mut wrapped = false;
         while remaining > 0 {
             let chunk_len = self.layout.seq_len(chunk_row, self.first_row)? as usize;
@@ -190,46 +217,23 @@ impl ReferenceCursor {
             }
             let available = chunk_len - offset_in_chunk;
             let take = remaining.min(available);
-            self.chunk_bases_into(&mut out, chunk_row, chunk_len, offset_in_chunk, take)?;
+            self.chunk_bases_into(out, chunk_row, chunk_len, offset_in_chunk, take)?;
             remaining -= take;
             offset_in_chunk = 0;
             if remaining > 0 {
                 if self.same_reference(chunk_row, chunk_row + 1)? {
                     chunk_row += 1;
                 } else if !wrapped && self.is_circular_at(chunk_row)? {
-                    // A circular reference — the mitochondrion, plasmids —
-                    // has alignments that span its origin, so running off
-                    // the end means starting over at its first chunk
-                    // (ncbi-vdb does the same,
-                    // libs/axf/ref-tbl-sub-select.c:228). Once only: a span
-                    // longer than the whole reference would otherwise loop.
                     chunk_row = self.layout.reference_start(chunk_row, self.first_row)?;
                     wrapped = true;
                 } else {
-                    // End of a linear reference. Return the short span
-                    // rather than failing, exactly as `ref_sub_select`
-                    // does — its read loop is bounded by the reference's
-                    // `stop_id` (ref-tbl-sub-select.c:204). A span can
-                    // overrun when soft clipping widens it, and those
-                    // positions are mismatches that never read the
-                    // reference. Splicing in the next chromosome's bases
-                    // would silently corrupt the read.
                     break;
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    /// Resolve one chunk row's bases, mirroring ncbi-vdb's
-    /// `ref_restore_read`: prefer embedded `CMP_READ`, pad a short row with
-    /// Ns, treat `SEQ_START == 0` as an all-N chunk, and otherwise fetch
-    /// from the external refseq object named by `SEQ_ID`.
-    /// Append `take` bases of chunk `chunk_row`, starting `offset` into it,
-    /// mirroring ncbi-vdb's `ref_restore_read`: prefer embedded `CMP_READ`,
-    /// pad a short row with Ns, treat `SEQ_START == 0` as an all-N chunk,
-    /// and otherwise fetch from the external refseq object named by
-    /// `SEQ_ID`.
     fn chunk_bases_into(
         &self,
         out: &mut Vec<u8>,
@@ -241,14 +245,14 @@ impl ReferenceCursor {
         if let Some(cmp) = &self.cmp_read {
             let stored = cmp.two_na_row_len(chunk_row)?;
             if stored >= chunk_len {
-                out.extend_from_slice(&cmp.read_2na_range(chunk_row, offset, take)?);
+                cmp.append_2na_range(chunk_row, offset, take, out)?;
                 return Ok(());
             }
             if stored > 0 {
                 // Short row: real bases then N padding out to SEQ_LEN.
                 let real = stored.saturating_sub(offset).min(take);
                 if real > 0 {
-                    out.extend_from_slice(&cmp.read_2na_range(chunk_row, offset, real)?);
+                    cmp.append_2na_range(chunk_row, offset, real, out)?;
                 }
                 out.resize(out.len() + (take - real), BASE_N);
                 return Ok(());
@@ -267,6 +271,10 @@ impl ReferenceCursor {
             return Ok(());
         }
 
+        let seq_idx = self.layout.seq_id_idx(chunk_row, self.first_row)?;
+        if let Some(Some(obj)) = self.external_by_idx.get(seq_idx) {
+            return obj.bases_at_into(seq_start - 1 + offset as u64, take, out);
+        }
         let external = self.external.as_ref().ok_or_else(|| {
             Error::CsraUnsupported(
                 "cSRA: reference bases are stored externally but no refseq \
@@ -275,8 +283,7 @@ impl ReferenceCursor {
             )
         })?;
         let seq_id = self.layout.seq_id(chunk_row, self.first_row)?;
-        out.extend_from_slice(&external.bases_at(seq_id, seq_start - 1 + offset as u64, take)?);
-        Ok(())
+        external.bases_at_into(seq_id, seq_start - 1 + offset as u64, take, out)
     }
 
     /// Is the reference at `row` circular? Only external refseq objects
@@ -315,7 +322,7 @@ impl ReferenceLayout {
     /// Open the REFERENCE layout columns from an archive and read them in.
     ///
     /// Build this **once per accession** and share the `Arc`: decode
-    /// workers construct a `ReferenceCursor` per chunk, and re-reading the
+    /// workers each construct a `ReferenceCursor`, and re-reading the
     /// layout each time costs more than the random lookups it replaces.
     pub fn open<R: Read + Seek>(
         archive: &mut KarArchive<R>,
@@ -425,9 +432,14 @@ impl ReferenceLayout {
         Ok(self.seq_start[Self::index(row, first_row, self.seq_start.len(), "SEQ_START")?])
     }
 
-    fn seq_id(&self, row: i64, first_row: i64) -> Result<&str> {
+    fn seq_id_idx(&self, row: i64, first_row: i64) -> Result<usize> {
         let i = Self::index(row, first_row, self.seq_id.len(), "SEQ_ID")?;
-        Ok(&self.seq_id_names[self.seq_id[i] as usize])
+        Ok(self.seq_id[i] as usize)
+    }
+
+    fn seq_id(&self, row: i64, first_row: i64) -> Result<&str> {
+        let idx = self.seq_id_idx(row, first_row)?;
+        Ok(&self.seq_id_names[idx])
     }
 
     /// First chunk row of the reference that `row` belongs to.

@@ -1875,7 +1875,7 @@ fn srr30022414_linkage_group_rows_1_and_2() {
             .unwrap()
             .map(std::sync::Arc::new),
         linkage_group: true,
-        read_filter: false,
+        ..Default::default()
     };
     let csra = CsraCursor::open_with_shared(&mut archive, &path, None, Some(&shared)).unwrap();
     assert_eq!(
@@ -1886,6 +1886,56 @@ fn srr30022414_linkage_group_rows_1_and_2() {
         csra.linkage_group(2).unwrap(),
         b"CB:TCAAACCAGTCATCCC-1|UB:CTAACCCTAACC"
     );
+}
+
+/// The batch decode resolves linkage groups inside its sorted
+/// PRIMARY_ALIGNMENT pass; it must agree with the per-spot
+/// [`CsraCursor::linkage_group`] lookup for every spot. Same fixture and
+/// env var as above.
+#[ignore]
+#[test]
+fn srr30022414_batch_linkage_group_matches_per_spot() {
+    use sracha_core::vdb::csra::{CsraCursor, CsraShared, SpotBatch};
+    use sracha_core::vdb::kar::KarArchive;
+    use sracha_core::vdb::refseq::RefSeqStore;
+
+    let Some(path) = std::env::var_os("SRACHA_SRR30022414").map(PathBuf::from) else {
+        eprintln!("SRACHA_SRR30022414 not set; skipping");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path(), SplitMode::Split3, CompressionMode::None);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let paths = rt
+        .block_on(sracha_core::pipeline::refseq::prepare_external_refseqs(
+            &path, None, &config,
+        ))
+        .unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut archive = KarArchive::open(std::io::BufReader::new(file)).unwrap();
+    let shared = CsraShared {
+        refseqs: Some(std::sync::Arc::new(RefSeqStore::open(&paths).unwrap())),
+        reference: sracha_core::vdb::reference::ReferenceLayout::open(&mut archive, &path)
+            .unwrap()
+            .map(std::sync::Arc::new),
+        linkage_group: true,
+        ..Default::default()
+    };
+    let csra = CsraCursor::open_with_shared(&mut archive, &path, None, Some(&shared)).unwrap();
+    let mut batch = SpotBatch::default();
+    csra.read_spots_batch_into(1, 4097, &mut batch).unwrap();
+    assert_eq!(batch.spots.len(), 4096);
+    for sp in &batch.spots {
+        assert_eq!(
+            &batch.linkage[sp.lg_start..sp.lg_start + sp.lg_len],
+            csra.linkage_group(sp.row_id).unwrap().as_slice(),
+            "spot {}",
+            sp.row_id
+        );
+    }
 }
 
 /// Regression guard for re-running a finished accession. The second run's
