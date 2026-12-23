@@ -1611,6 +1611,7 @@ fn run_fastq_csra(
             .into_iter()
             .flatten()
             .any(|t| t.uses_linkage_group()),
+        read_filter: config.read_filter.is_some(),
     };
     // Open the vdbcache sidecar when present. Each decode worker opens
     // its own copy below (mmap/file handles are not Send across rayon
@@ -1798,6 +1799,7 @@ fn run_fastq_csra(
                         // Already INSDC `xread_type` bytes, orientation bits
                         // and all; taken as-is.
                         read_types: &scratch.read_types,
+                        read_filter: &scratch.read_filter,
                     },
                     acc,
                     &fastq_config,
