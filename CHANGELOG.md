@@ -1,12 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Performance
-
-- Linux (musl) release binaries use mimalloc, cutting wall time by about 14% for
-  gzip output and 20% for decoding to stdout.
-
 ## 0.13.0 (2026-12-23)
 
 ### Features
