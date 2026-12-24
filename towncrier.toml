@@ -1,0 +1,35 @@
+[tool.towncrier]
+name = "sracha"
+directory = "changelog.d"
+filename = "CHANGELOG.md"
+start_string = "<!-- towncrier release notes start -->\n"
+# The release workflow extracts notes by matching this heading.
+title_format = "## {version} ({project_date})"
+issue_format = "[#{issue}](https://github.com/rnabioco/sracha-rs/issues/{issue})"
+underlines = ["", "", ""]
+ignore = ["README.md"]
+
+[[tool.towncrier.type]]
+directory = "feature"
+name = "Features"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "performance"
+name = "Performance"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "fix"
+name = "Fixes"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "maintenance"
+name = "Maintenance"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "thanks"
+name = "Thanks"
+showcontent = true
