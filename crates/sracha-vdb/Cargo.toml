@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 byteorder.workspace = true
+crc-fast.workspace = true
 flate2.workspace = true
 libdeflate-sys.workspace = true
 libdeflater.workspace = true
