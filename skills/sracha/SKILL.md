@@ -17,9 +17,8 @@ sracha get --dry-run --dry-run-format json PRJNA675068   # every run a project r
 
 Status messages go to stderr, so stdout can be piped to `jq`.
 
-- **`info` can exit 0 having printed nothing.** When an accession fails to
-  resolve, the error goes only to stderr. Check that the output parses and has
-  one object per run you expected, with no `error` key.
+- `info` exits non-zero when any accession fails. With `--format json` the
+  failed ones appear as `{"accession": ..., "error": ...}` beside the rest.
 - Take read structure from `info` (`read_lengths`, `read_types`), not from
   `--dry-run`, whose `avg_read_len` is NCBI's estimate. Trust it only when
   `read_lengths_source` is `archive`.
@@ -54,8 +53,7 @@ Status messages go to stderr, so stdout can be piped to `jq`.
   100 GiB stop with exit 1 unless you pass `-y`. List the runs and their total
   size first, and get the user's agreement before adding `-y` to something
   large.
-- Pass `--no-progress` when capturing logs. `-q` does not silence the status
-  messages.
+- Pass `--no-progress` when capturing logs, or `-q` to print only errors.
 - One failed accession does not stop the rest; the exit status is non-zero and
   the failures are listed at the end. `--fail-fast` changes that.
 - Re-running the same command is safe: downloads resume, and finished

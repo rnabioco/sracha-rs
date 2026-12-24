@@ -1,3 +1,27 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Silence status messages and progress bars for the whole process (`-q`).
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+pub fn is_quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
+}
+
+/// `eprintln!` for status messages, silent under [`set_quiet`]. Errors use
+/// `eprintln!` directly.
+#[macro_export]
+macro_rules! status {
+    ($($arg:tt)*) => {
+        if !$crate::util::is_quiet() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 /// Format a byte count as a human-readable string (e.g., "276.15 MiB").
 pub fn format_size(bytes: u64) -> String {
     const KIB: u64 = 1024;

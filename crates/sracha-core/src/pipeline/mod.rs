@@ -141,7 +141,12 @@ pub(crate) fn order_tag(accession: &str) -> String {
 /// (use `{prefix}` in the template) so users can tell which accession it is.
 pub(crate) fn make_styled_pb(total: u64, template: &str, prefix: &str) -> indicatif::ProgressBar {
     use std::io::IsTerminal;
-    let pb = if std::io::stderr().is_terminal() {
+    let pb = if crate::util::is_quiet() {
+        indicatif::ProgressBar::with_draw_target(
+            Some(total),
+            indicatif::ProgressDrawTarget::hidden(),
+        )
+    } else if std::io::stderr().is_terminal() {
         multi_progress().add(indicatif::ProgressBar::new(total))
     } else {
         let target = indicatif::ProgressDrawTarget::term_like_with_hz(Box::new(LogTarget), 1);
@@ -1449,7 +1454,7 @@ fn finish_decode(
     sra_size: u64,
 ) -> Result<()> {
     if let Some(msg) = single_end_warning(acc, config, spots_read, reads_written) {
-        eprintln!("{msg}");
+        crate::status!("{msg}");
     }
 
     // One JSONL line per accession (passing or failing) in the shared

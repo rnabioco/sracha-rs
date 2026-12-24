@@ -302,7 +302,8 @@ mirrors and vdbcache size. Unknown scalars are `null` and empty lists are `[]`
 ```
 
 An accession that fails to resolve appears as `{"accession": "...", "error": "..."}`
-so one failure does not break the array. Local `.sra` paths and remote accessions
+so one failure does not break the array; the other rows still print and `info`
+exits non-zero. Local `.sra` paths and remote accessions
 mix in the same array. Fields shown above are abridged; see the full output for
 `accession`, `path`, `archive_type`, `nreads`, `spots`, `bases`, `bases_estimated`,
 `size_bytes`, `platform`, `md5`, `source`, `source_url`, `alt_mirrors`,
