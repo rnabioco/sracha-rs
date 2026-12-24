@@ -4,6 +4,11 @@ mod progress;
 mod style;
 mod vdb_cmd;
 
+// musl's malloc costs 14-20% wall-clock on decode and gzip output.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::Path;
 
 use anyhow::{Context, Result};
