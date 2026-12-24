@@ -1617,6 +1617,36 @@ pub fn stream_window(
     })
 }
 
+/// [`stream_window`], downloading and decoding the whole archive when
+/// streaming fails for a reason a local decode might not share.
+///
+/// `preflight` receives the streaming error before anything is downloaded;
+/// size estimates made for the window do not cover the archive, so the caller
+/// re-checks them there and returns `Err` to refuse the download. No fallback
+/// under `--stdout`, where records already written can't be taken back.
+pub async fn stream_window_or_download(
+    resolved: &ResolvedAccession,
+    config: &PipelineConfig,
+    preflight: impl FnOnce(&Error) -> Result<()>,
+) -> Result<PipelineStats> {
+    let err = match tokio::task::block_in_place(|| stream_window(resolved, config)) {
+        Ok(stats) => return Ok(stats),
+        Err(e) => e,
+    };
+    if config.stdout
+        || matches!(
+            err,
+            Error::Cancelled { .. }
+                | Error::CsraUnsupported { .. }
+                | Error::UnsupportedPlatform { .. }
+        )
+    {
+        return Err(err);
+    }
+    preflight(&err)?;
+    run_get(resolved, config).await
+}
+
 /// Convert a remote SRA archive directly to FASTQ over HTTP byte-range
 /// requests without downloading the full `.sra` file.
 ///

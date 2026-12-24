@@ -776,35 +776,26 @@ async fn main() -> Result<()> {
 
                 // ---- Spot window over range requests ------------------------------
                 if stream_shares[i].is_some() {
-                    let mut result = tokio::task::block_in_place(|| {
-                        sracha_core::pipeline::stream_window(resolved, &pipeline_config)
-                    });
-                    // Download the archive if streaming fails for a reason a
-                    // local decode might not share. Not under `--stdout`, where
-                    // records already written can't be taken back.
-                    if let Err(e) = &result
-                        && !args.stdout
-                        && !matches!(
-                            e,
-                            sracha_core::error::Error::Cancelled { .. }
-                                | sracha_core::error::Error::CsraUnsupported { .. }
-                                | sracha_core::error::Error::UnsupportedPlatform { .. }
-                        )
-                    {
-                        eprintln!(
-                            "{}: streaming failed ({e}); downloading the archive instead",
-                            style::header(&resolved.accession),
-                        );
-                        result =
-                            match sracha_core::pipeline::download_sra(resolved, &pipeline_config)
-                                .await
-                            {
-                                Ok(d) => tokio::task::block_in_place(|| {
-                                    sracha_core::pipeline::decode_sra(&d, &pipeline_config)
-                                }),
-                                Err(e) => Err(e),
-                            };
-                    }
+                    let result = sracha_core::pipeline::stream_window_or_download(
+                        resolved,
+                        &pipeline_config,
+                        |e| {
+                            eprintln!(
+                                "{}: streaming failed ({e}); downloading the archive instead",
+                                style::header(&resolved.accession),
+                            );
+                            check_fallback_download(
+                                &resolved_all,
+                                &mut sizes,
+                                i,
+                                disposition,
+                                args.yes,
+                                (!args.no_disk_check).then_some(args.output_dir.as_path()),
+                            )
+                            .map_err(|e| sracha_core::error::Error::Pipeline(e.to_string()))
+                        },
+                    )
+                    .await;
                     match result {
                         Ok(stats) => {
                             if stats.spots_read == 0 && stats.bytes_transferred == 0 {
@@ -2275,6 +2266,28 @@ fn expected_bytes_each(
         .collect()
 }
 
+/// Repeat the preflight for run `i`, whose spot window could not be streamed.
+///
+/// `sizes` counted only the window's share of it; downloading instead costs the
+/// whole archive (plus the windowed output, already in that share). The disk
+/// check covers this run and the ones after it: earlier outputs are on disk.
+fn check_fallback_download(
+    resolved: &[ResolvedAccession],
+    sizes: &mut [u64],
+    i: usize,
+    disposition: SraDisposition,
+    yes: bool,
+    output_dir: Option<&Path>,
+) -> Result<()> {
+    sizes[i] = resolved[i].sra_file.size.saturating_add(sizes[i]);
+    // Projects already needed `--yes` to get this far.
+    check_download_confirmation(resolved, sizes, yes, false)?;
+    if let Some(dir) = output_dir {
+        check_disk_space(peak_disk_bytes(&sizes[i..], disposition), dir)?;
+    }
+    Ok(())
+}
+
 /// Check that the target directory has enough free disk space for
 /// `required_bytes`.
 ///
@@ -2415,6 +2428,36 @@ mod tests {
             vdbcache_file: None,
             run_info: None,
         }
+    }
+
+    #[test]
+    fn fallback_download_is_confirmed_at_full_archive_size() {
+        let resolved = vec![make_resolved_acc("SRR1", HUGE)];
+        let disposition = SraDisposition::DecodeToFastq { compressed: true };
+        // The window's share passed the original preflight.
+        let mut sizes = vec![1000];
+        assert!(check_download_confirmation(&resolved, &sizes, false, false).is_ok());
+
+        let err = check_fallback_download(&resolved, &mut sizes, 0, disposition, false, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("--yes"), "{err}");
+    }
+
+    #[test]
+    fn fallback_download_checks_disk_at_full_archive_size() {
+        let resolved = vec![make_resolved_acc("SRR1", u64::MAX / 2)];
+        let dir = tempfile::tempdir().unwrap();
+        let disposition = SraDisposition::DecodeToFastq { compressed: true };
+        let err = check_fallback_download(
+            &resolved,
+            &mut [1000],
+            0,
+            disposition,
+            true,
+            Some(dir.path()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("disk space"), "{err}");
     }
 
     // -----------------------------------------------------------------------
