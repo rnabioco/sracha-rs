@@ -104,7 +104,8 @@ impl FlatBytes {
 #[cfg(test)]
 pub(crate) use crate::vdb::blob_codecs::expand_via_page_map;
 pub(crate) use crate::vdb::blob_codecs::{
-    decode_irzip_column, decode_quality_encoding, decode_raw, decode_zip_encoding,
+    decode_irzip_column, decode_irzip_rows, decode_quality_encoding, decode_raw,
+    decode_zip_encoding,
 };
 
 /// `INSDC:SRA:read_filter` value for a rejected read.
@@ -808,7 +809,16 @@ pub(crate) fn decode_blob_to_fastq(
             .and_then(|pm| pm.lengths.first().copied())
             .unwrap_or(1) as usize;
 
-        let rl_bytes = decode_irzip_column(&rldecoded)?;
+        // Rows of the READ_LEN blob that pair with this READ blob. Its blob
+        // may cover far more rows than READ's (DRR023226, SRR18959644).
+        let skip_rows = (raw.read_start_id - raw.read_len_start_id).max(0) as usize;
+        let take_rows = raw.read_id_range as usize;
+        let windowed = decode_irzip_rows(&rldecoded, skip_rows, take_rows)?;
+        let is_windowed = windowed.is_some();
+        let rl_bytes = match windowed {
+            Some(bytes) => bytes,
+            None => decode_irzip_column(&rldecoded)?,
+        };
 
         let mut lengths: Vec<u32> = rl_bytes
             .as_chunks::<4>()
@@ -817,13 +827,11 @@ pub(crate) fn decode_blob_to_fastq(
             .map(|&chunk| u32::from_le_bytes(chunk))
             .collect();
 
-        // Trim to just the rows that pair with this READ blob: skip
-        // `(read_start_id - read_len_start_id) * rps` values from the
-        // front and keep `read_id_range * rps` values. Required when
-        // READ_LEN's blob covers more rows than READ's (DRR023226).
-        let row_offset = (raw.read_start_id - raw.read_len_start_id).max(0) as usize * rps;
-        let row_take = raw.read_id_range as usize * rps;
-        if row_offset > 0 || lengths.len() > row_offset + row_take {
+        // Without a page map the values are one record per row: skip
+        // `skip_rows * rps` of them and keep `take_rows * rps`.
+        let row_offset = skip_rows * rps;
+        let row_take = take_rows * rps;
+        if !is_windowed && (row_offset > 0 || lengths.len() > row_take) {
             let end = (row_offset + row_take).min(lengths.len());
             let start = row_offset.min(end);
             // In-place trim: shift the kept window to the front, then
