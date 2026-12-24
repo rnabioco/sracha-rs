@@ -91,6 +91,8 @@ Key design: download of accession N+1 overlaps with decode of accession N (prefe
 - **No C dependencies**: The VDB parser is pure Rust. When investigating VDB format questions, read the ncbi-vdb C source code rather than guessing.
 - **Resume support**: Downloads preserve partial files and `.sracha-progress` sidecars on interruption. FASTQ conversion has no checkpoints — partial outputs are deleted on Ctrl-C, temp SRA file is kept.
 
+- **Changelog**: towncrier. Don't edit `CHANGELOG.md`; add `changelog.d/<PR>.<type>.md` (see `changelog.d/README.md`). At release, `pixi run changelog --version X.Y.Z`.
+
 ## Testing
 
 Unit tests are inline in each module. Integration tests in `crates/sracha-core/tests/pipeline.rs` are `#[ignore]`d by default (they download real SRA files from NCBI). Fixtures are cached in `tests/fixtures/`. The `validation/` directory contains shell scripts that compare sracha output against sra-tools reference output.
