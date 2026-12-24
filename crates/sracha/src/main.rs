@@ -50,6 +50,7 @@ where
 
 use cli::{Cli, Command, InfoFormat};
 use sracha_core::accession::{self, InputAccession};
+use sracha_core::download::Md5Lookup;
 use sracha_core::info::{InfoEntry, InfoRecord};
 use sracha_core::sdl::{ResolvedAccession, SdlClient};
 use sracha_core::util::{format_bases, format_size, thousands};
@@ -210,7 +211,7 @@ async fn main() -> Result<()> {
                 "Resolving {} accession(s)",
                 style::count(ncbi_accessions.len()),
             ));
-            let resolved_all = resolve_accessions(
+            let (resolved_all, unresolved) = resolve_accessions_lenient(
                 &ncbi_accessions,
                 &client,
                 args.prefer_sdl,
@@ -219,6 +220,10 @@ async fn main() -> Result<()> {
                 sracha_core::s3::DEFAULT_PROBE_CONCURRENCY,
             )
             .await?;
+            if let Some((_, message)) = unresolved.into_iter().next() {
+                anyhow::bail!("{message}");
+            }
+            let md5_lookup = pending_md5(&resolved_all, &client, args.format.into());
             sp.finish(format!(
                 "Resolved {} accession(s)",
                 style::count(resolved_all.len()),
@@ -249,9 +254,13 @@ async fn main() -> Result<()> {
             for resolved in &resolved_all {
                 let acc = &resolved.accession;
                 let output_path = args.output_dir.join(format!("{acc}.sra"));
-                let outcome =
-                    sracha_core::pipeline::download_sra_object(resolved, &output_path, &dl_config)
-                        .await?;
+                let outcome = sracha_core::pipeline::download_sra_object_with(
+                    resolved,
+                    &output_path,
+                    &dl_config,
+                    md5_lookup.as_ref().map(|l| l.for_accession(acc)).as_ref(),
+                )
+                .await?;
                 report_transfer(
                     acc,
                     outcome.archive.bytes_transferred,
@@ -464,7 +473,7 @@ async fn main() -> Result<()> {
                     }
                 }
             );
-            let (resolved_all, unresolved) = resolved?;
+            let (mut resolved_all, unresolved) = resolved?;
             if args.fail_fast
                 && let Some((_, message)) = unresolved.first()
             {
@@ -492,6 +501,15 @@ async fn main() -> Result<()> {
                     "none of the {} accession(s) could be resolved",
                     unresolved.len()
                 );
+            }
+
+            // Downloads fetch a missing MD5 alongside the transfer. Listings and
+            // metadata sidecars report it, so they wait for it here.
+            let md5_lookup = pending_md5(&resolved_all, &sdl_client, args.format.into());
+            if (args.dry_run || args.metadata.is_some())
+                && let Some(lookup) = &md5_lookup
+            {
+                fill_md5(&mut resolved_all, lookup).await?;
             }
 
             if args.dry_run {
@@ -686,6 +704,9 @@ async fn main() -> Result<()> {
                     connections,
                     auto_scale_connections,
                     run_info: resolved.run_info.clone(),
+                    md5_lookup: md5_lookup
+                        .as_ref()
+                        .map(|l| l.for_accession(&resolved.accession)),
                     resume,
                     cancelled: Some(cancelled.clone()),
                     http_client: Some(http_client.clone()),
@@ -1952,7 +1973,7 @@ async fn resolve_accessions(
     format: sracha_core::sdl::FormatPreference,
     head_concurrency: usize,
 ) -> Result<Vec<ResolvedAccession>> {
-    let (resolved, unresolved) = resolve_accessions_lenient(
+    let (mut resolved, unresolved) = resolve_accessions_lenient(
         run_accessions,
         client,
         prefer_sdl,
@@ -1964,7 +1985,58 @@ async fn resolve_accessions(
     if let Some((_, message)) = unresolved.into_iter().next() {
         anyhow::bail!("{message}");
     }
+    if let Some(lookup) = pending_md5(&resolved, client, format) {
+        fill_md5(&mut resolved, &lookup).await?;
+    }
     Ok(resolved)
+}
+
+/// The SDL lookup for resolved runs that have no MD5: large SRA files are S3
+/// multipart uploads, whose ETags are not MD5s. The direct S3 URL is kept;
+/// only the authoritative digest comes from SDL, in one batched request made
+/// when first needed.
+fn pending_md5(
+    resolved: &[ResolvedAccession],
+    client: &SdlClient,
+    format: sracha_core::sdl::FormatPreference,
+) -> Option<Md5Lookup> {
+    let needed: Vec<String> = resolved
+        .iter()
+        .filter(|r| r.sra_file.md5.is_none())
+        .map(|r| r.accession.clone())
+        .collect();
+    if needed.is_empty() {
+        return None;
+    }
+    let http = client.http_client().clone();
+    Some(Md5Lookup::new(move || {
+        let client = SdlClient::with_client(http.clone());
+        let needed = needed.clone();
+        async move {
+            tracing::info!(
+                "fetching MD5 from SDL for {} accession(s) (S3 multipart ETag)",
+                needed.len()
+            );
+            // Only the MD5 is wanted here, so skip the RunInfo EFetch.
+            let results = client.resolve_many_with(&needed, format, false).await?;
+            Ok(results
+                .into_iter()
+                .filter_map(|r| r.ok())
+                .filter_map(|r| Some((r.accession, r.sra_file.md5?)))
+                .collect())
+        }
+    }))
+}
+
+/// Wait for `lookup` and record its digests on `resolved`, for output that
+/// reports them.
+async fn fill_md5(resolved: &mut [ResolvedAccession], lookup: &Md5Lookup) -> Result<()> {
+    for r in resolved {
+        if r.sra_file.md5.is_none() {
+            r.sra_file.md5 = lookup.for_accession(&r.accession).get().await?;
+        }
+    }
+    Ok(())
 }
 
 /// Like [`resolve_accessions`], but an accession that cannot be resolved
@@ -2071,39 +2143,6 @@ async fn resolve_accessions_lenient(
     }
 
     let mut resolved: Vec<ResolvedAccession> = resolved.into_iter().flatten().collect();
-
-    // Phase 2.5: Supplement S3-resolved accessions missing MD5 via SDL.
-    // Large SRA files use S3 multipart uploads whose ETags are not MD5s.
-    // We keep the fast S3 download URL but get the authoritative MD5 from SDL.
-    let md5_needed: Vec<String> = resolved
-        .iter()
-        .filter(|r| r.sra_file.md5.is_none())
-        .map(|r| r.accession.clone())
-        .collect();
-    if !md5_needed.is_empty() {
-        tracing::info!(
-            "fetching MD5 from SDL for {} accession(s) (S3 multipart ETag)",
-            md5_needed.len()
-        );
-        // Only the MD5 is wanted here, so skip the RunInfo EFetch.
-        let sdl_results = client.resolve_many_with(&md5_needed, format, false).await?;
-        let md5_map: std::collections::HashMap<String, String> = sdl_results
-            .into_iter()
-            .filter_map(|r| r.ok())
-            .filter_map(|r| {
-                let md5 = r.sra_file.md5.clone()?;
-                Some((r.accession.clone(), md5))
-            })
-            .collect();
-        for r in &mut resolved {
-            if r.sra_file.md5.is_none()
-                && let Some(md5) = md5_map.get(&r.accession)
-            {
-                tracing::debug!("{}: supplemented MD5 from SDL: {md5}", r.accession);
-                r.sra_file.md5 = Some(md5.clone());
-            }
-        }
-    }
 
     // Phase 3: apply RunInfo (already fetched in parallel with Phase 1).
     if let Some(run_info_map) = run_info_early {

@@ -56,7 +56,10 @@ use blob_decode::{
 use marker::{
     StatsEntry, check_completion_marker, marker_path, write_completion_marker, write_stats_file,
 };
-pub use object::{DownloadOutcome, ObjectTransfer, download_sra_object, vdbcache_path_for};
+pub use object::{
+    DownloadOutcome, ObjectTransfer, download_sra_object, download_sra_object_with,
+    vdbcache_path_for,
+};
 pub use validate::{ValidationResult, run_validate};
 
 // ---------------------------------------------------------------------------
@@ -2305,7 +2308,8 @@ pub async fn download_sra(
         expected_prefix: None,
     };
 
-    let dl_future = download_sra_object(resolved, &temp_path, &dl_config);
+    let dl_future =
+        download_sra_object_with(resolved, &temp_path, &dl_config, config.md5_lookup.as_ref());
 
     let dl_result = if let Some(ref flag) = config.cancelled {
         let flag = flag.clone();

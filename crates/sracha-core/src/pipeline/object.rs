@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::download::{DownloadConfig, DownloadResult, download_file};
+use crate::download::{
+    DownloadConfig, DownloadResult, ExpectedMd5, Md5Lookup, download_file_expecting,
+};
 use crate::error::{Error, Result};
 use crate::sdl::{ResolvedAccession, ResolvedFile};
 
@@ -42,6 +44,7 @@ pub fn vdbcache_path_for(archive_path: &Path) -> PathBuf {
 async fn download_one(
     accession: &str,
     file: &ResolvedFile,
+    md5_lookup: Option<&Md5Lookup>,
     what: &str,
     dest: &Path,
     cfg: &DownloadConfig,
@@ -65,10 +68,13 @@ async fn download_one(
         size,
         md5,
         bytes_transferred,
-    } = download_file(
+    } = download_file_expecting(
         std::slice::from_ref(&mirror.url),
         file.size,
-        file.md5.as_deref(),
+        match (file.md5.as_deref(), md5_lookup) {
+            (None, Some(lookup)) => ExpectedMd5::Pending(lookup),
+            (md5, _) => ExpectedMd5::Known(md5),
+        },
         dest,
         &cfg,
     )
@@ -91,12 +97,31 @@ pub async fn download_sra_object(
     archive_path: &Path,
     cfg: &DownloadConfig,
 ) -> Result<DownloadOutcome> {
+    download_sra_object_with(resolved, archive_path, cfg, None).await
+}
+
+/// [`download_sra_object`] for a run resolved without its archive MD5:
+/// `md5_lookup` supplies it while the download runs, and the archive is still
+/// verified against it before this returns.
+pub async fn download_sra_object_with(
+    resolved: &ResolvedAccession,
+    archive_path: &Path,
+    cfg: &DownloadConfig,
+    md5_lookup: Option<&Md5Lookup>,
+) -> Result<DownloadOutcome> {
     let acc = &resolved.accession;
     // The vdbcache is independent of the archive and small (tens of MiB),
     // so fetch both at once instead of tacking it on after the archive.
     // It gets a modest slice of the connection budget and no progress bar
     // of its own (two bars would fight over the terminal).
-    let archive_fut = download_one(acc, &resolved.sra_file, "archive", archive_path, cfg);
+    let archive_fut = download_one(
+        acc,
+        &resolved.sra_file,
+        md5_lookup,
+        "archive",
+        archive_path,
+        cfg,
+    );
     let vdbcache_fut = async {
         match &resolved.vdbcache_file {
             Some(vdb) => {
@@ -108,6 +133,7 @@ pub async fn download_sra_object(
                 download_one(
                     acc,
                     vdb,
+                    None,
                     "vdbcache",
                     &vdbcache_path_for(archive_path),
                     &side_cfg,

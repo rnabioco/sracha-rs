@@ -107,6 +107,11 @@ pub struct PipelineConfig {
     pub min_spot_id: Option<u64>,
     /// Last spot (1-based, inclusive) to convert (`--max-spot-id`).
     pub max_spot_id: Option<u64>,
+    /// The archive MD5 when resolution did not supply one, for
+    /// [`download_sra`] to fetch while it downloads and verify before decode.
+    ///
+    /// [`download_sra`]: crate::pipeline::download_sra
+    pub md5_lookup: Option<crate::download::Md5Lookup>,
 }
 
 impl Default for PipelineConfig {
@@ -146,6 +151,7 @@ impl Default for PipelineConfig {
             refseq_cache_dir: None,
             min_spot_id: None,
             max_spot_id: None,
+            md5_lookup: None,
         }
     }
 }
