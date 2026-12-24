@@ -1,13 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Performance
-
-- Decoding is no longer quadratic when `READ_LEN` is stored in a few very large
-  blobs, as in some BGISEQ runs: the first 4M spots of SRR18959644 decode in
-  3 s instead of 158 s.
-
 ## 0.13.0 (2026-12-23)
 
 ### Features
