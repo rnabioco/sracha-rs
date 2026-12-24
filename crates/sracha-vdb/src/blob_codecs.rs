@@ -28,6 +28,49 @@ pub fn decode_raw(raw: &[u8], checksum_type: u8, row_count: u64) -> Result<blob:
 /// `READ_LEN`, `READ_START`, `X`, and `Y` the caller reinterprets these
 /// bytes as `u32`/`i32` values.
 pub fn decode_irzip_column(decoded: &blob::DecodedBlob<'_>) -> Result<Vec<u8>> {
+    expand_via_page_map(decode_irzip_ints(decoded)?, &decoded.page_map)
+}
+
+/// [`decode_irzip_column`] restricted to the rows `[skip, skip + take)`.
+///
+/// Only the window is expanded. One READ_LEN blob can cover millions of rows
+/// and be shared by thousands of READ blobs, so expanding all of it for each
+/// of them is quadratic in the size of the run (SRR18959644).
+///
+/// Returns `None` when there is no non-identity page map: the stored values are
+/// then already one per row, and the caller slices them.
+pub fn decode_irzip_rows(
+    decoded: &blob::DecodedBlob<'_>,
+    skip: usize,
+    take: usize,
+) -> Result<Option<Vec<u8>>> {
+    let Some(pm) = decoded
+        .page_map
+        .as_ref()
+        .filter(|pm| !pm.mapping.is_identity())
+    else {
+        return Ok(None);
+    };
+    let ints = decode_irzip_ints(decoded)?;
+    let extents = pm.row_extents_range(skip, take)?;
+    let elems: usize = extents.iter().map(|e| e.len as usize).sum();
+    let mut out = Vec::with_capacity(elems * 4);
+    for e in &extents {
+        let start = e.offset as usize * 4;
+        let end = start + e.len as usize * 4;
+        let row = ints.get(start..end).ok_or_else(|| {
+            Error::Format(format!(
+                "page_map: row wants data[{start}..{end}] but data has {} bytes",
+                ints.len(),
+            ))
+        })?;
+        out.extend_from_slice(row);
+    }
+    Ok(Some(out))
+}
+
+/// The stored (unexpanded) integers of an irzip/izip blob.
+fn decode_irzip_ints(decoded: &blob::DecodedBlob<'_>) -> Result<Vec<u8>> {
     let hdr_version = decoded.headers.first().map(|h| h.version).unwrap_or(0);
     let decoded_ints = if hdr_version >= 1 {
         let hdr = &decoded.headers[0];
@@ -56,7 +99,7 @@ pub fn decode_irzip_column(decoded: &blob::DecodedBlob<'_>) -> Result<Vec<u8>> {
     } else {
         blob::izip_decode(&decoded.data, 32)?
     };
-    expand_via_page_map(decoded_ints, &decoded.page_map)
+    Ok(decoded_ints)
 }
 
 /// Expand decoded integer data to one entry per logical row via the page map.
@@ -657,6 +700,39 @@ mod tests {
         };
         let got = decode_irzip_column(&decoded).expect("passthrough must succeed");
         assert_eq!(got, raw);
+    }
+
+    #[test]
+    fn decode_irzip_rows_matches_a_slice_of_the_full_expansion() {
+        // Two stored rows of two u32s, repeated 3 and 2 times.
+        use crate::blob::{BlobHeaderFrame, PageMap, RowMapping};
+        let raw: Vec<u8> = [8u32, 151, 10, 90]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let decoded = DecodedBlob {
+            data: Cow::Owned(raw.clone()),
+            adjust: 0,
+            big_endian: false,
+            headers: vec![BlobHeaderFrame {
+                version: 2,
+                osize: raw.len() as u64,
+                ..Default::default()
+            }],
+            page_map: Some(PageMap {
+                data_recs: 2,
+                lengths: vec![2],
+                leng_runs: vec![5],
+                mapping: RowMapping::RepeatCounts(vec![3, 2]),
+            }),
+            row_length: None,
+        };
+        let full = decode_irzip_column(&decoded).unwrap();
+        for (skip, take) in [(0, 5), (0, 1), (2, 2), (4, 1), (3, 10), (5, 1)] {
+            let got = decode_irzip_rows(&decoded, skip, take).unwrap().unwrap();
+            let end = ((skip + take) * 8).min(full.len());
+            assert_eq!(got, full[skip * 8..end], "skip={skip} take={take}");
+        }
     }
 
     #[test]
