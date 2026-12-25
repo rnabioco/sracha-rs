@@ -305,6 +305,7 @@ async fn main() -> Result<()> {
 
             // Inputs skipped because sracha can't reconstruct their cSRA.
             let mut fastq_skipped: Vec<String> = Vec::new();
+            let mut fastq_missing: Vec<&str> = Vec::new();
             for input in &args.inputs {
                 let sra_path = std::path::Path::new(input);
                 if !sra_path.exists() {
@@ -321,6 +322,7 @@ async fn main() -> Result<()> {
                             input,
                         );
                     }
+                    fastq_missing.push(input);
                     continue;
                 }
 
@@ -385,6 +387,14 @@ async fn main() -> Result<()> {
                      (see the per-input hints above for the ENA fallback)",
                     fastq_skipped.len(),
                     fastq_skipped.join(", "),
+                );
+            }
+            if !fastq_missing.is_empty() {
+                anyhow::bail!(
+                    "{} of {} input(s) not found: {}",
+                    fastq_missing.len(),
+                    args.inputs.len(),
+                    fastq_missing.join(", "),
                 );
             }
 

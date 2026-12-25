@@ -124,20 +124,20 @@ fn zstd_level_out_of_range_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fastq_missing_file_reports_error() {
-    // Current behaviour: `sracha fastq <missing>` prints an error to
-    // stderr but exits 0 (multi-file input continues on per-file
-    // failures). This test fences the error-reporting contract — a future
-    // refactor that silently swallowed the missing input would break it.
-    // Exit-code semantics are left deliberately unasserted; if that policy
-    // changes, add the `.failure()` expectation alongside.
+fn fastq_missing_file_exits_nonzero_after_trying_every_input() {
     let tmp = tempfile::tempdir().unwrap();
+    let missing = |name: &str| tmp.path().join(name);
     bin()
-        .args(["fastq", "/definitely-does-not-exist-sracha-test.sra", "-O"])
+        .args(["-q", "fastq"])
+        .arg(missing("first-missing.sra"))
+        .arg(missing("second-missing.sra"))
+        .arg("-O")
         .arg(tmp.path())
         .args(["--no-gzip", "--no-progress"])
         .assert()
-        .stderr(predicate::str::contains("file not found"));
+        .failure()
+        .stderr(predicate::str::contains("file not found").count(2))
+        .stderr(predicate::str::contains("2 of 2 input(s) not found"));
 }
 
 // ---------------------------------------------------------------------------
@@ -240,8 +240,7 @@ fn fastq_stdout_mode_streams_fastq() {
 #[test]
 fn fastq_corrupt_input_reports_error() {
     // Garbage content at a valid path — the CLI must at least surface the
-    // decode error on stderr. Exit-code policy (see
-    // `fastq_missing_file_reports_error`) is intentionally not asserted:
+    // decode error on stderr. The exit code is intentionally not asserted:
     // whether garbage input should terminate the process or just log an
     // error and move on to the next input is a policy decision, but a
     // silent success here would always be wrong.
