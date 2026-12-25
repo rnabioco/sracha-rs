@@ -306,7 +306,11 @@ async fn main() -> Result<()> {
             // Inputs skipped because sracha can't reconstruct their cSRA.
             let mut fastq_skipped: Vec<String> = Vec::new();
             let mut fastq_missing: Vec<&str> = Vec::new();
+            let cancelled = cancel_on_ctrl_c();
             for input in &args.inputs {
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let sra_path = std::path::Path::new(input);
                 if !sra_path.exists() {
                     eprintln!(
@@ -329,17 +333,21 @@ async fn main() -> Result<()> {
                 // Local files: one connection, no sidecar, no run-info — all
                 // the `PipelineConfig` defaults on top of the shared flags.
                 let mut pipeline_config = args.pipeline_config(split_mode, compression);
+                pipeline_config.cancelled = Some(cancelled.clone());
 
                 // Aligned runs whose REFERENCE holds only the chunk layout
                 // need the assembly's bases fetched before decode; a no-op
                 // for every other archive shape.
-                match sracha_core::pipeline::refseq::prepare_external_refseqs(
-                    sra_path,
-                    None,
-                    &pipeline_config,
-                )
-                .await
-                {
+                let prepared = tokio::select! {
+                    prepared = sracha_core::pipeline::refseq::prepare_external_refseqs(
+                        sra_path,
+                        None,
+                        &pipeline_config,
+                    ) => prepared,
+                    // An interrupted download stays in the cache for resume.
+                    () = cancel_requested(&cancelled) => break,
+                };
+                match prepared {
                     Ok(paths) => pipeline_config.refseq_paths = paths,
                     Err(e) => {
                         let acc = sra_path
@@ -354,9 +362,19 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                let stats = match sracha_core::pipeline::run_fastq(sra_path, None, &pipeline_config)
-                {
+                let decoded = tokio::task::block_in_place(|| {
+                    sracha_core::pipeline::run_fastq(sra_path, None, &pipeline_config)
+                });
+                let stats = match decoded {
                     Ok(s) => s,
+                    Err(sracha_core::error::Error::Cancelled { output_files }) => {
+                        for path in &output_files {
+                            if let Err(e) = std::fs::remove_file(path) {
+                                tracing::warn!("failed to remove {}: {e}", path.display());
+                            }
+                        }
+                        break;
+                    }
                     // Undecodable cSRA — suggest ENA and skip this input
                     // instead of aborting the whole invocation.
                     Err(sracha_core::error::Error::CsraUnsupported { accession, message }) => {
@@ -379,6 +397,11 @@ async fn main() -> Result<()> {
                         status!("  wrote {}", style::path(path.display()));
                     }
                 }
+            }
+
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                eprintln!("Interrupted -- cleaned up partial output.");
+                std::process::exit(130);
             }
 
             if !fastq_skipped.is_empty() {
@@ -645,26 +668,9 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // -- Ctrl-C signal handling --
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::atomic::Ordering;
 
-            let cancelled = Arc::new(AtomicBool::new(false));
-            {
-                let cancelled = cancelled.clone();
-                tokio::spawn(async move {
-                    tokio::signal::ctrl_c().await.ok();
-                    eprintln!(
-                        "\nInterrupted -- shutting down gracefully. \
-                         Press Ctrl-C again to force quit."
-                    );
-                    cancelled.store(true, Ordering::SeqCst);
-
-                    tokio::signal::ctrl_c().await.ok();
-                    eprintln!("\nForce quit.");
-                    std::process::exit(1);
-                });
-            }
+            let cancelled = cancel_on_ctrl_c();
 
             // Which phase a Ctrl-C landed in determines what was left on disk,
             // and therefore what we tell the user the next run will do.
@@ -1409,6 +1415,34 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Vdb(args) => vdb_cmd::run(args.cmd).await,
+    }
+}
+
+/// Turn the first Ctrl-C into a flag for the pipeline to poll, so it can
+/// remove its partial outputs; the second one force quits.
+fn cancel_on_ctrl_c() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancelled.clone();
+    tokio::spawn(async move {
+        tokio::signal::ctrl_c().await.ok();
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        eprintln!(
+            "\nInterrupted -- shutting down gracefully. \
+             Press Ctrl-C again to force quit."
+        );
+
+        tokio::signal::ctrl_c().await.ok();
+        eprintln!("\nForce quit.");
+        std::process::exit(1);
+    });
+    cancelled
+}
+
+/// Resolve once `cancelled` is set, for racing against async work that does
+/// not poll it.
+async fn cancel_requested(cancelled: &std::sync::atomic::AtomicBool) {
+    while !cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 

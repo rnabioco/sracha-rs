@@ -302,3 +302,180 @@ fn get_project_stdout_holds_only_records() {
         assert!(record[2].starts_with('+'), "not a record: {:?}", record[2]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Ctrl-C during `fastq` (#281)
+// ---------------------------------------------------------------------------
+
+/// Each test pre-creates one `.partial` output as a FIFO, so the conversion
+/// cannot finish until the test reads it: SIGINT always lands mid-decode.
+#[cfg(unix)]
+mod ctrl_c {
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, ErrorKind, Read};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::shared_fixture;
+
+    struct Interrupted {
+        child: Child,
+        stderr: BufReader<ChildStderr>,
+        fifo: File,
+        seen: String,
+    }
+
+    /// Start `sracha fastq` on `inputs`, wait until it is writing `partial`,
+    /// and send one SIGINT.
+    fn interrupt(inputs: &[&Path], out: &Path, partial: &str) -> Interrupted {
+        let path = out.join(partial);
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // Non-blocking, so opening does not wait for the writer.
+        let mut fifo = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sracha"))
+            .arg("fastq")
+            .args(inputs)
+            .arg("-O")
+            .arg(out)
+            .args(["--no-gzip", "--no-progress", "--force", "-t", "2"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+
+        let start = Instant::now();
+        let mut buf = [0u8; 1];
+        loop {
+            match fifo.read(&mut buf) {
+                Ok(n) if n > 0 => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("reading {partial}: {e}"),
+            }
+            assert!(child.try_wait().unwrap().is_none(), "child exited early");
+            assert!(start.elapsed() < Duration::from_secs(120), "no output");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let run = Interrupted {
+            child,
+            stderr,
+            fifo,
+            seen: String::new(),
+        };
+        run.sigint();
+        run
+    }
+
+    impl Interrupted {
+        fn sigint(&self) {
+            // SAFETY: plain signal to our own child, which is not yet reaped.
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) };
+        }
+
+        /// Read stderr until the handler acknowledges the first Ctrl-C.
+        fn wait_for_handler(&mut self) {
+            while !self.seen.contains("Press Ctrl-C again") {
+                let n = self.stderr.read_line(&mut self.seen).unwrap();
+                assert!(n > 0, "killed without handling SIGINT: {}", self.seen);
+            }
+        }
+
+        /// Let the writer run to completion and collect the exit status.
+        fn finish(mut self) -> (ExitStatus, String) {
+            let mut buf = vec![0u8; 64 * 1024];
+            let start = Instant::now();
+            while self.child.try_wait().unwrap().is_none() {
+                if !matches!(self.fifo.read(&mut buf), Ok(n) if n > 0) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(start.elapsed() < Duration::from_secs(120), "child hung");
+            }
+            self.stderr.read_to_string(&mut self.seen).unwrap();
+            (self.child.wait().unwrap(), self.seen)
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn fixture(name: &str) -> Option<PathBuf> {
+        let path = shared_fixture(name);
+        if !path.exists() {
+            eprintln!("skipping: fixture not present at {}", path.display());
+            return None;
+        }
+        Some(path)
+    }
+
+    fn assert_cleans_up(name: &str, partial: &str) {
+        let Some(fixture) = fixture(name) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        // A second input, under its own name, that must never be started.
+        let first = tmp.path().join(name);
+        let second = tmp.path().join("second.sra");
+        std::os::unix::fs::symlink(&fixture, &first).unwrap();
+        std::os::unix::fs::symlink(&fixture, &second).unwrap();
+
+        let mut run = interrupt(&[&first, &second], &out, partial);
+        run.wait_for_handler();
+        let (status, stderr) = run.finish();
+
+        assert_eq!(status.code(), Some(130), "{stderr}");
+        assert_eq!(names(&out), Vec::<String>::new(), "{stderr}");
+        assert!(!stderr.contains("second"), "{stderr}");
+        assert!(first.exists() && fixture.exists(), "input was deleted");
+    }
+
+    #[test]
+    #[ignore] // requires SRR28588231.sra fixture
+    fn ctrl_c_fastq_removes_partials() {
+        assert_cleans_up("SRR28588231.sra", "SRR28588231_1.fastq.partial");
+    }
+
+    #[test]
+    #[ignore] // requires VDB-3418.sra (cSRA) fixture
+    fn ctrl_c_fastq_csra_removes_partials() {
+        assert_cleans_up("VDB-3418.sra", "VDB-3418.fastq.partial");
+    }
+
+    #[test]
+    #[ignore] // requires SRR28588231.sra fixture
+    fn ctrl_c_twice_force_quits_fastq() {
+        let Some(fixture) = fixture("SRR28588231.sra") else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut run = interrupt(&[&fixture], tmp.path(), "SRR28588231_1.fastq.partial");
+        run.wait_for_handler();
+        // Nothing drains the FIFO, so only the second Ctrl-C can end this.
+        run.sigint();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = run.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "did not quit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(1));
+    }
+}

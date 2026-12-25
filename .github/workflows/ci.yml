@@ -131,7 +131,8 @@ jobs:
       - name: Run integration tests
         run: >
           cargo nextest run --all-features --profile ci
-          --run-ignored=ignored-only -E 'package(sracha-core)'
+          --run-ignored=ignored-only
+          -E 'package(sracha-core) | (package(sracha) & test(/^ctrl_c::/))'
 
   coverage:
     name: Coverage
