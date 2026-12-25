@@ -46,36 +46,13 @@ fn hex16(bytes: &[u8]) -> String {
 // init=0, no reflection, no final XOR. This does NOT match CRC-32/ISO-HDLC
 // (the `crc32fast` crate) — they share a polynomial but differ on reflection
 // and seed. Source: ncbi-vdb/libs/klib/crc32.c.
-const fn build_crc32_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let poly: u32 = 0x04C11DB7;
-    let mut i = 0;
-    while i < 256 {
-        let mut c: u32 = (i as u32) << 24;
-        let mut j = 0;
-        while j < 8 {
-            c = if c & 0x8000_0000 != 0 {
-                (c << 1) ^ poly
-            } else {
-                c << 1
-            };
-            j += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-}
-
-static NCBI_CRC32_TABLE: [u32; 256] = build_crc32_table();
-
+//
+// It is CRC-32/CKSUM without the final XOR, so `crc-fast` can compute it with
+// carry-less multiply (PCLMULQDQ / PMULL, detected at run time, with a table
+// fallback). The tests check it against a byte-at-a-time implementation.
 pub(crate) fn ncbi_crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0;
-    for &b in data {
-        let idx = ((crc >> 24) as u8) ^ b;
-        crc = (crc << 8) ^ NCBI_CRC32_TABLE[idx as usize];
-    }
-    crc
+    let cksum = crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Cksum, data) as u32;
+    cksum ^ u32::MAX
 }
 
 // ---------------------------------------------------------------------------
@@ -3033,6 +3010,34 @@ mod tests {
         blob.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // wrong CRC
         let err = decode_blob(&blob, 1, 1, 8).unwrap_err();
         assert!(matches!(err, Error::BlobIntegrity { kind: "CRC32", .. }));
+    }
+
+    /// Byte-at-a-time, bit-by-bit transcription of the ncbi-vdb definition.
+    fn ncbi_crc32_reference(data: &[u8]) -> u32 {
+        data.iter().fold(0u32, |mut crc, &b| {
+            crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                let carry = crc & 0x8000_0000 != 0;
+                crc <<= 1;
+                if carry {
+                    crc ^= 0x04C1_1DB7;
+                }
+            }
+            crc
+        })
+    }
+
+    proptest::proptest! {
+        // Lengths span the short-input and folded SIMD paths; `skip` varies
+        // the alignment of the slice.
+        #[test]
+        fn ncbi_crc32_matches_reference(
+            data in proptest::collection::vec(proptest::num::u8::ANY, 0..5000),
+            skip in 0usize..64,
+        ) {
+            let data = &data[skip.min(data.len())..];
+            proptest::prop_assert_eq!(ncbi_crc32(data), ncbi_crc32_reference(data));
+        }
     }
 
     #[test]

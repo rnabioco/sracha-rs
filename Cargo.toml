@@ -39,6 +39,7 @@ anyhow = "1"
 thiserror = "2"
 
 # Integrity
+crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 md-5 = "0.11"
 
 # Binary parsing
