@@ -53,6 +53,10 @@ const MAX_PARALLEL_CONNS: usize = 8;
 /// that three attempts is plenty.
 const MAX_RETRIES: u32 = 3;
 
+/// Longest wait for response headers, or for the next piece of a body. Not a
+/// cap on the whole request: an 8 MiB range on a slow link takes minutes.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Counts bytes actually pulled over the wire.
 ///
 /// Shared with the caller so a test can assert that an inspection command
@@ -104,11 +108,15 @@ impl HttpRangeReader {
     /// Same as [`open`](Self::open), but reporting transfer volume into a
     /// caller-owned [`TransferStats`].
     pub fn with_stats(url: &str, stats: TransferStats) -> io::Result<Self> {
+        Self::with_stall_timeout(url, stats, STALL_TIMEOUT)
+    }
+
+    fn with_stall_timeout(url: &str, stats: TransferStats, stall: Duration) -> io::Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .user_agent(format!("sracha/{}", env!("CARGO_PKG_VERSION")))
             .pool_max_idle_per_host(MAX_PARALLEL_CONNS * 2)
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
+            .timeout(stall)
             .build()
             .map_err(io::Error::other)?;
 
@@ -202,7 +210,7 @@ impl HttpRangeReader {
     }
 
     fn try_fetch(&self, range: &str, expected_len: usize) -> io::Result<Vec<u8>> {
-        let resp = self
+        let mut resp = self
             .client
             .get(&self.url)
             .header(reqwest::header::RANGE, range)
@@ -220,9 +228,10 @@ impl HttpRangeReader {
             )));
         }
 
-        let bytes = resp
-            .bytes()
-            .map(|b| b.to_vec())
+        // `Response::bytes` would put the client timeout on the whole body;
+        // each `read` gets its own.
+        let mut bytes = Vec::with_capacity(expected_len);
+        resp.read_to_end(&mut bytes)
             .map_err(|e| io::Error::other(format!("reading range {range}: {e}")))?;
 
         if bytes.len() != expected_len {
@@ -466,6 +475,68 @@ mod tests {
 
     fn body(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Answers one HEAD, then one range GET whose body arrives in `pieces`
+    /// with a pause before each.
+    fn serve_trickle(body: Vec<u8>, pieces: usize, pause: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let head = request_line.starts_with("HEAD");
+                let status = if head {
+                    "200 OK"
+                } else {
+                    "206 Partial Content"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\
+                     Connection: close\r\n\r\n",
+                    body.len()
+                );
+                if !head {
+                    for piece in body.chunks(body.len().div_ceil(pieces)) {
+                        std::thread::sleep(pause);
+                        let _ = stream.write_all(piece);
+                    }
+                }
+            }
+        });
+        format!("http://{addr}/archive.sra")
+    }
+
+    #[test]
+    fn slow_but_progressing_range_outlives_the_stall_timeout() {
+        let data = body(8000);
+        // 1.6 s in total, never more than 200 ms between pieces.
+        let url = serve_trickle(data.clone(), 8, Duration::from_millis(200));
+        let stats = TransferStats::default();
+        let mut r =
+            HttpRangeReader::with_stall_timeout(&url, stats, Duration::from_secs(1)).unwrap();
+        let mut buf = vec![0u8; data.len()];
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, data);
+        // One HEAD and one GET: no timed-out attempt was retried.
+        assert_eq!(r.stats().requests(), 2);
+    }
+
+    #[test]
+    fn stalled_range_still_times_out() {
+        let url = serve_trickle(body(8000), 2, Duration::from_millis(600));
+        let stats = TransferStats::default();
+        let mut r =
+            HttpRangeReader::with_stall_timeout(&url, stats, Duration::from_millis(200)).unwrap();
+        assert!(r.read_exact(&mut [0u8; 8000]).is_err());
     }
 
     #[test]

@@ -56,7 +56,10 @@ use blob_decode::{
 use marker::{
     StatsEntry, check_completion_marker, marker_path, write_completion_marker, write_stats_file,
 };
-pub use object::{DownloadOutcome, ObjectTransfer, download_sra_object, vdbcache_path_for};
+pub use object::{
+    DownloadOutcome, ObjectTransfer, download_sra_object, download_sra_object_with,
+    vdbcache_path_for,
+};
 pub use validate::{ValidationResult, run_validate};
 
 // ---------------------------------------------------------------------------
@@ -1622,6 +1625,36 @@ pub fn stream_window(
     })
 }
 
+/// [`stream_window`], downloading and decoding the whole archive when
+/// streaming fails for a reason a local decode might not share.
+///
+/// `preflight` receives the streaming error before anything is downloaded;
+/// size estimates made for the window do not cover the archive, so the caller
+/// re-checks them there and returns `Err` to refuse the download. No fallback
+/// under `--stdout`, where records already written can't be taken back.
+pub async fn stream_window_or_download(
+    resolved: &ResolvedAccession,
+    config: &PipelineConfig,
+    preflight: impl FnOnce(&Error) -> Result<()>,
+) -> Result<PipelineStats> {
+    let err = match tokio::task::block_in_place(|| stream_window(resolved, config)) {
+        Ok(stats) => return Ok(stats),
+        Err(e) => e,
+    };
+    if config.stdout
+        || matches!(
+            err,
+            Error::Cancelled { .. }
+                | Error::CsraUnsupported { .. }
+                | Error::UnsupportedPlatform { .. }
+        )
+    {
+        return Err(err);
+    }
+    preflight(&err)?;
+    run_get(resolved, config).await
+}
+
 /// Convert a remote SRA archive directly to FASTQ over HTTP byte-range
 /// requests without downloading the full `.sra` file.
 ///
@@ -2310,7 +2343,8 @@ pub async fn download_sra(
         expected_prefix: None,
     };
 
-    let dl_future = download_sra_object(resolved, &temp_path, &dl_config);
+    let dl_future =
+        download_sra_object_with(resolved, &temp_path, &dl_config, config.md5_lookup.as_ref());
 
     let dl_result = if let Some(ref flag) = config.cancelled {
         let flag = flag.clone();

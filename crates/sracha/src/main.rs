@@ -51,6 +51,7 @@ where
 
 use cli::{Cli, Command, InfoFormat};
 use sracha_core::accession::{self, InputAccession};
+use sracha_core::download::Md5Lookup;
 use sracha_core::info::{InfoEntry, InfoRecord};
 use sracha_core::sdl::{ResolvedAccession, SdlClient};
 use sracha_core::util::{format_bases, format_size, thousands};
@@ -213,7 +214,7 @@ async fn main() -> Result<()> {
                 "Resolving {} accession(s)",
                 style::count(ncbi_accessions.len()),
             ));
-            let resolved_all = resolve_accessions(
+            let (resolved_all, unresolved) = resolve_accessions_lenient(
                 &ncbi_accessions,
                 &client,
                 args.prefer_sdl,
@@ -222,6 +223,10 @@ async fn main() -> Result<()> {
                 sracha_core::s3::DEFAULT_PROBE_CONCURRENCY,
             )
             .await?;
+            if let Some((_, message)) = unresolved.into_iter().next() {
+                anyhow::bail!("{message}");
+            }
+            let md5_lookup = pending_md5(&resolved_all, &client, args.format.into());
             sp.finish(format!(
                 "Resolved {} accession(s)",
                 style::count(resolved_all.len()),
@@ -252,9 +257,13 @@ async fn main() -> Result<()> {
             for resolved in &resolved_all {
                 let acc = &resolved.accession;
                 let output_path = args.output_dir.join(format!("{acc}.sra"));
-                let outcome =
-                    sracha_core::pipeline::download_sra_object(resolved, &output_path, &dl_config)
-                        .await?;
+                let outcome = sracha_core::pipeline::download_sra_object_with(
+                    resolved,
+                    &output_path,
+                    &dl_config,
+                    md5_lookup.as_ref().map(|l| l.for_accession(acc)).as_ref(),
+                )
+                .await?;
                 report_transfer(
                     acc,
                     outcome.archive.bytes_transferred,
@@ -467,7 +476,7 @@ async fn main() -> Result<()> {
                     }
                 }
             );
-            let (resolved_all, unresolved) = resolved?;
+            let (mut resolved_all, unresolved) = resolved?;
             if args.fail_fast
                 && let Some((_, message)) = unresolved.first()
             {
@@ -495,6 +504,15 @@ async fn main() -> Result<()> {
                     "none of the {} accession(s) could be resolved",
                     unresolved.len()
                 );
+            }
+
+            // Downloads fetch a missing MD5 alongside the transfer. Listings and
+            // metadata sidecars report it, so they wait for it here.
+            let md5_lookup = pending_md5(&resolved_all, &sdl_client, args.format.into());
+            if (args.dry_run || args.metadata.is_some())
+                && let Some(lookup) = &md5_lookup
+            {
+                fill_md5(&mut resolved_all, lookup).await?;
             }
 
             if args.dry_run {
@@ -689,6 +707,9 @@ async fn main() -> Result<()> {
                     connections,
                     auto_scale_connections,
                     run_info: resolved.run_info.clone(),
+                    md5_lookup: md5_lookup
+                        .as_ref()
+                        .map(|l| l.for_accession(&resolved.accession)),
                     resume,
                     cancelled: Some(cancelled.clone()),
                     http_client: Some(http_client.clone()),
@@ -779,35 +800,26 @@ async fn main() -> Result<()> {
 
                 // ---- Spot window over range requests ------------------------------
                 if stream_shares[i].is_some() {
-                    let mut result = tokio::task::block_in_place(|| {
-                        sracha_core::pipeline::stream_window(resolved, &pipeline_config)
-                    });
-                    // Download the archive if streaming fails for a reason a
-                    // local decode might not share. Not under `--stdout`, where
-                    // records already written can't be taken back.
-                    if let Err(e) = &result
-                        && !args.stdout
-                        && !matches!(
-                            e,
-                            sracha_core::error::Error::Cancelled { .. }
-                                | sracha_core::error::Error::CsraUnsupported { .. }
-                                | sracha_core::error::Error::UnsupportedPlatform { .. }
-                        )
-                    {
-                        status!(
-                            "{}: streaming failed ({e}); downloading the archive instead",
-                            style::header(&resolved.accession),
-                        );
-                        result =
-                            match sracha_core::pipeline::download_sra(resolved, &pipeline_config)
-                                .await
-                            {
-                                Ok(d) => tokio::task::block_in_place(|| {
-                                    sracha_core::pipeline::decode_sra(&d, &pipeline_config)
-                                }),
-                                Err(e) => Err(e),
-                            };
-                    }
+                    let result = sracha_core::pipeline::stream_window_or_download(
+                        resolved,
+                        &pipeline_config,
+                        |e| {
+                            status!(
+                                "{}: streaming failed ({e}); downloading the archive instead",
+                                style::header(&resolved.accession),
+                            );
+                            check_fallback_download(
+                                &resolved_all,
+                                &mut sizes,
+                                i,
+                                disposition,
+                                args.yes,
+                                (!args.no_disk_check).then_some(args.output_dir.as_path()),
+                            )
+                            .map_err(|e| sracha_core::error::Error::Pipeline(e.to_string()))
+                        },
+                    )
+                    .await;
                     match result {
                         Ok(stats) => {
                             if stats.spots_read == 0 && stats.bytes_transferred == 0 {
@@ -1115,16 +1127,24 @@ async fn main() -> Result<()> {
             // Use the same resolver as `get`/`fetch` so info reports the
             // actual download source (s3-direct vs sdl-s3/ncbi/gs)
             // that sracha will pick up when downloading.
-            let (resolved, unresolved) = match resolve_accessions_lenient(
-                &run_accessions,
-                &client,
-                false, // prefer_sdl
-                true,  // need_run_info
-                sracha_core::sdl::FormatPreference::Sra,
-                sracha_core::s3::DEFAULT_PROBE_CONCURRENCY,
-            )
-            .await
-            {
+            let lookup = async {
+                let format = sracha_core::sdl::FormatPreference::Sra;
+                let (mut resolved, unresolved) = resolve_accessions_lenient(
+                    &run_accessions,
+                    &client,
+                    false, // prefer_sdl
+                    true,  // need_run_info
+                    format,
+                    sracha_core::s3::DEFAULT_PROBE_CONCURRENCY,
+                )
+                .await?;
+                // `info` reports the MD5, so wait for it here.
+                if let Some(md5) = pending_md5(&resolved, &client, format) {
+                    fill_md5(&mut resolved, &md5).await?;
+                }
+                anyhow::Ok((resolved, unresolved))
+            };
+            let (resolved, unresolved) = match lookup.await {
                 Ok(r) => r,
                 // A request-level failure takes every run with it.
                 Err(e) => {
@@ -1981,39 +2001,64 @@ fn print_info_table(entries: &[InfoEntry<'_>], size_overrides: Option<&[u64]>) {
 /// Size threshold (in bytes) above which downloads require `--yes` confirmation.
 const LARGE_DOWNLOAD_THRESHOLD: u64 = 100 * 1024 * 1024 * 1024; // 100 GiB
 
+/// The SDL lookup for resolved runs that have no MD5: large SRA files are S3
+/// multipart uploads, whose ETags are not MD5s. The direct S3 URL is kept;
+/// only the authoritative digest comes from SDL, in one batched request made
+/// when first needed.
+fn pending_md5(
+    resolved: &[ResolvedAccession],
+    client: &SdlClient,
+    format: sracha_core::sdl::FormatPreference,
+) -> Option<Md5Lookup> {
+    let needed: Vec<String> = resolved
+        .iter()
+        .filter(|r| r.sra_file.md5.is_none())
+        .map(|r| r.accession.clone())
+        .collect();
+    if needed.is_empty() {
+        return None;
+    }
+    let http = client.http_client().clone();
+    Some(Md5Lookup::new(move || {
+        let client = SdlClient::with_client(http.clone());
+        let needed = needed.clone();
+        async move {
+            tracing::info!(
+                "fetching MD5 from SDL for {} accession(s) (S3 multipart ETag)",
+                needed.len()
+            );
+            // Only the MD5 is wanted here, so skip the RunInfo EFetch.
+            let results = client.resolve_many_with(&needed, format, false).await?;
+            Ok(results
+                .into_iter()
+                .filter_map(|r| r.ok())
+                .filter_map(|r| Some((r.accession, r.sra_file.md5?)))
+                .collect())
+        }
+    }))
+}
+
+/// Wait for `lookup` and record its digests on `resolved`, for output that
+/// reports them.
+async fn fill_md5(resolved: &mut [ResolvedAccession], lookup: &Md5Lookup) -> Result<()> {
+    for r in resolved {
+        if r.sra_file.md5.is_none() {
+            r.sra_file.md5 = lookup.for_accession(&r.accession).get().await?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolve accessions with direct S3 probing, falling back to SDL per-accession.
 ///
 /// When `prefer_sdl` is `true`, skips S3 and uses SDL directly (current behavior).
 /// When `need_run_info` is `true`, fetches read structure metadata via EUtils
 /// for FASTQ conversion (needed by the `get` command).
 /// When `format` is `Sralite`, skips S3 (SRA-lite files are not on the ODP bucket).
-async fn resolve_accessions(
-    run_accessions: &[String],
-    client: &SdlClient,
-    prefer_sdl: bool,
-    need_run_info: bool,
-    format: sracha_core::sdl::FormatPreference,
-    head_concurrency: usize,
-) -> Result<Vec<ResolvedAccession>> {
-    let (resolved, unresolved) = resolve_accessions_lenient(
-        run_accessions,
-        client,
-        prefer_sdl,
-        need_run_info,
-        format,
-        head_concurrency,
-    )
-    .await?;
-    if let Some((_, message)) = unresolved.into_iter().next() {
-        anyhow::bail!("{message}");
-    }
-    Ok(resolved)
-}
-
-/// Like [`resolve_accessions`], but an accession that cannot be resolved
-/// (SDL 404, no SRA file) is returned in the second vector as
-/// `(accession, message)` instead of failing the whole batch. Request-level
-/// failures (network, SDL unreachable) still return `Err`.
+///
+/// An accession that cannot be resolved (SDL 404, no SRA file) is returned in
+/// the second vector as `(accession, message)` instead of failing the whole
+/// batch. Request-level failures (network, SDL unreachable) still return `Err`.
 async fn resolve_accessions_lenient(
     run_accessions: &[String],
     client: &SdlClient,
@@ -2114,39 +2159,6 @@ async fn resolve_accessions_lenient(
     }
 
     let mut resolved: Vec<ResolvedAccession> = resolved.into_iter().flatten().collect();
-
-    // Phase 2.5: Supplement S3-resolved accessions missing MD5 via SDL.
-    // Large SRA files use S3 multipart uploads whose ETags are not MD5s.
-    // We keep the fast S3 download URL but get the authoritative MD5 from SDL.
-    let md5_needed: Vec<String> = resolved
-        .iter()
-        .filter(|r| r.sra_file.md5.is_none())
-        .map(|r| r.accession.clone())
-        .collect();
-    if !md5_needed.is_empty() {
-        tracing::info!(
-            "fetching MD5 from SDL for {} accession(s) (S3 multipart ETag)",
-            md5_needed.len()
-        );
-        // Only the MD5 is wanted here, so skip the RunInfo EFetch.
-        let sdl_results = client.resolve_many_with(&md5_needed, format, false).await?;
-        let md5_map: std::collections::HashMap<String, String> = sdl_results
-            .into_iter()
-            .filter_map(|r| r.ok())
-            .filter_map(|r| {
-                let md5 = r.sra_file.md5.clone()?;
-                Some((r.accession.clone(), md5))
-            })
-            .collect();
-        for r in &mut resolved {
-            if r.sra_file.md5.is_none()
-                && let Some(md5) = md5_map.get(&r.accession)
-            {
-                tracing::debug!("{}: supplemented MD5 from SDL: {md5}", r.accession);
-                r.sra_file.md5 = Some(md5.clone());
-            }
-        }
-    }
 
     // Phase 3: apply RunInfo (already fetched in parallel with Phase 1).
     if let Some(run_info_map) = run_info_early {
@@ -2318,6 +2330,28 @@ fn expected_bytes_each(
         .collect()
 }
 
+/// Repeat the preflight for run `i`, whose spot window could not be streamed.
+///
+/// `sizes` counted only the window's share of it; downloading instead costs the
+/// whole archive (plus the windowed output, already in that share). The disk
+/// check covers this run and the ones after it: earlier outputs are on disk.
+fn check_fallback_download(
+    resolved: &[ResolvedAccession],
+    sizes: &mut [u64],
+    i: usize,
+    disposition: SraDisposition,
+    yes: bool,
+    output_dir: Option<&Path>,
+) -> Result<()> {
+    sizes[i] = resolved[i].sra_file.size.saturating_add(sizes[i]);
+    // Projects already needed `--yes` to get this far.
+    check_download_confirmation(resolved, sizes, yes, false)?;
+    if let Some(dir) = output_dir {
+        check_disk_space(peak_disk_bytes(&sizes[i..], disposition), dir)?;
+    }
+    Ok(())
+}
+
 /// Check that the target directory has enough free disk space for
 /// `required_bytes`.
 ///
@@ -2458,6 +2492,36 @@ mod tests {
             vdbcache_file: None,
             run_info: None,
         }
+    }
+
+    #[test]
+    fn fallback_download_is_confirmed_at_full_archive_size() {
+        let resolved = vec![make_resolved_acc("SRR1", HUGE)];
+        let disposition = SraDisposition::DecodeToFastq { compressed: true };
+        // The window's share passed the original preflight.
+        let mut sizes = vec![1000];
+        assert!(check_download_confirmation(&resolved, &sizes, false, false).is_ok());
+
+        let err = check_fallback_download(&resolved, &mut sizes, 0, disposition, false, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("--yes"), "{err}");
+    }
+
+    #[test]
+    fn fallback_download_checks_disk_at_full_archive_size() {
+        let resolved = vec![make_resolved_acc("SRR1", u64::MAX / 2)];
+        let dir = tempfile::tempdir().unwrap();
+        let disposition = SraDisposition::DecodeToFastq { compressed: true };
+        let err = check_fallback_download(
+            &resolved,
+            &mut [1000],
+            0,
+            disposition,
+            true,
+            Some(dir.path()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("disk space"), "{err}");
     }
 
     // -----------------------------------------------------------------------

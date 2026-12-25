@@ -1,4 +1,8 @@
 use std::collections::HashSet;
+mod md5_lookup;
+pub(crate) use md5_lookup::ExpectedMd5;
+pub use md5_lookup::Md5Lookup;
+
 use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
@@ -814,6 +818,19 @@ pub async fn download_file(
     output_path: &Path,
     config: &DownloadConfig,
 ) -> Result<DownloadResult> {
+    let md5 = ExpectedMd5::Known(expected_md5);
+    download_file_expecting(urls, expected_size, md5, output_path, config).await
+}
+
+/// [`download_file`] for a digest that may still be pending. A pending one is
+/// awaited only where it is compared, so a fresh download runs beside it.
+pub(crate) async fn download_file_expecting(
+    urls: &[String],
+    expected_size: u64,
+    md5: ExpectedMd5<'_>,
+    output_path: &Path,
+    config: &DownloadConfig,
+) -> Result<DownloadResult> {
     if urls.is_empty() {
         return Err(Error::Download {
             accession: String::new(),
@@ -836,7 +853,7 @@ pub async fn download_file(
 
             // File at expected size — verify MD5 if available, then skip.
             if expected_size > 0 && existing_size == expected_size {
-                if let Some(expected) = expected_md5 {
+                if let Some(expected) = md5.get().await? {
                     let computed = compute_md5(output_path).await?;
                     if computed == expected {
                         tracing::info!(
@@ -896,6 +913,12 @@ pub async fn download_file(
                 ),
             });
         }
+    }
+
+    if config.validate
+        && let ExpectedMd5::Pending(lookup) = md5
+    {
+        lookup.start();
     }
 
     // Prefer a caller-supplied client so multi-accession runs reuse TLS
@@ -979,7 +1002,11 @@ pub async fn download_file(
         let mut force_wipe_partial = false;
         let (chunks_to_download, mut progress): (Vec<(usize, ChunkRange)>, DownloadProgress) =
             if let Some(prev) = prev_progress {
-                let md5_changed = match (prev.expected_md5.as_deref(), expected_md5) {
+                let current = match prev.expected_md5 {
+                    Some(_) => md5.get().await?,
+                    None => None,
+                };
+                let md5_changed = match (prev.expected_md5.as_deref(), current.as_deref()) {
                     (Some(a), Some(b)) => a != b,
                     _ => false,
                 };
@@ -987,7 +1014,7 @@ pub async fn download_file(
                     tracing::warn!(
                         "progress sidecar MD5 {} != remote MD5 {} — restarting download",
                         prev.expected_md5.as_deref().unwrap_or("<none>"),
-                        expected_md5.unwrap_or("<none>"),
+                        current.as_deref().unwrap_or("<none>"),
                     );
                     force_wipe_partial = true;
                 }
@@ -1023,7 +1050,7 @@ pub async fn download_file(
                         chunk_size,
                         total_chunks,
                         completed_chunks: HashSet::new(),
-                        expected_md5: expected_md5.map(String::from),
+                        expected_md5: md5.peek(),
                     };
                     (indexed, progress)
                 }
@@ -1036,7 +1063,7 @@ pub async fn download_file(
                     chunk_size,
                     total_chunks,
                     completed_chunks: HashSet::new(),
-                    expected_md5: expected_md5.map(String::from),
+                    expected_md5: md5.peek(),
                 };
                 (indexed, progress)
             };
@@ -1116,7 +1143,8 @@ pub async fn download_file(
 
             // Hash the contiguous completed prefix while later chunks are
             // still downloading, so verification costs only the tail.
-            let (md5_tx, md5_task) = if config.validate && expected_md5.is_some() {
+            let hash_prefix = config.validate && !matches!(md5, ExpectedMd5::Known(None));
+            let (md5_tx, md5_task) = if hash_prefix {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
                 let task = tokio::spawn(prefix_md5_task(
                     rx,
@@ -1391,7 +1419,12 @@ pub async fn download_file(
     }
 
     // Verify MD5 if requested.
-    let md5_hex = if let (true, Some(expected)) = (config.validate, expected_md5) {
+    let expected = if config.validate {
+        md5.get().await?
+    } else {
+        None
+    };
+    let md5_hex = if let Some(expected) = expected {
         let computed = match prefix_md5 {
             Some(h) => h,
             None => compute_md5_with_spinner(output_path, config.progress).await?,
@@ -1400,7 +1433,7 @@ pub async fn download_file(
             // Clean up the bad file.
             let _ = tokio::fs::remove_file(output_path).await;
             return Err(Error::ChecksumMismatch {
-                expected: expected.to_string(),
+                expected,
                 actual: computed,
             });
         }
