@@ -196,7 +196,7 @@ pub async fn download_file_with_retries(
             );
             // The pause can run to minutes; say so rather than leaving a
             // stalled progress bar as the only sign of life.
-            eprintln!(
+            crate::status!(
                 "warning: transfer interrupted — resuming in {}s (attempt {}/{attempts})",
                 delay.as_secs(),
                 attempt + 1,
@@ -625,7 +625,7 @@ async fn compute_md5(path: &Path) -> Result<String> {
 
 /// [`compute_md5`] with a spinner so a long verification pass is not silent.
 async fn compute_md5_with_spinner(path: &Path, show: bool) -> Result<String> {
-    let sp = show.then(|| {
+    let sp = (show && !crate::util::is_quiet()).then(|| {
         let sp = indicatif::ProgressBar::new_spinner();
         sp.set_message("verifying checksum");
         sp.enable_steady_tick(std::time::Duration::from_millis(120));

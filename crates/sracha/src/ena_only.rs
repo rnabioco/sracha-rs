@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use sracha_core::ena::{self, EnaResolved};
 use sracha_core::fastq::SplitMode;
+use sracha_core::status;
 use sracha_core::util::format_size;
 
 use crate::{cli, style};
@@ -129,7 +130,7 @@ pub(crate) async fn run(args: &cli::GetArgs) -> Result<()> {
                     "ena",
                 );
                 for path in &stats.output_files {
-                    eprintln!("  wrote {}", style::path(path.display()));
+                    status!("  wrote {}", style::path(path.display()));
                 }
             }
             Err(sracha_core::error::Error::Cancelled { .. }) => break,

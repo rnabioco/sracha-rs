@@ -184,7 +184,7 @@ pub async fn prepare_external_refseqs(
 
     if !to_fetch.is_empty() {
         let total: u64 = to_fetch.iter().map(|(_, f)| f.size).sum();
-        eprintln!(
+        crate::status!(
             "  fetching {} external reference object(s) ({}) into {}",
             to_fetch.len(),
             crate::util::format_size(total),

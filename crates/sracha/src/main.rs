@@ -13,6 +13,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use sracha_core::status;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::{self, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
@@ -67,6 +68,8 @@ async fn main() -> Result<()> {
     enable_windows_ansi();
 
     let cli = Cli::parse();
+
+    sracha_core::util::set_quiet(cli.quiet);
 
     // Set up tracing
     let filter = match (cli.quiet, cli.verbose) {
@@ -191,7 +194,7 @@ async fn main() -> Result<()> {
                         }
                     };
                     report_transfer(acc, transferred, file.size, "ena");
-                    eprintln!("  wrote {}", style::path(out.display()));
+                    status!("  wrote {}", style::path(out.display()));
                 }
             }
 
@@ -267,7 +270,7 @@ async fn main() -> Result<()> {
                     outcome.archive.size,
                     &outcome.archive.service,
                 );
-                eprintln!("  wrote {}", style::path(outcome.archive.path.display()));
+                status!("  wrote {}", style::path(outcome.archive.path.display()));
                 // Split-archive cSRA keeps REFERENCE / alignment columns in a
                 // `.sra.vdbcache` that `sracha fastq` finds next to the .sra.
                 if let Some(vdb) = &outcome.vdbcache {
@@ -277,7 +280,7 @@ async fn main() -> Result<()> {
                         vdb.size,
                         &vdb.service,
                     );
-                    eprintln!("  wrote {}", style::path(vdb.path.display()));
+                    status!("  wrote {}", style::path(vdb.path.display()));
                 }
             }
             Ok(())
@@ -363,7 +366,7 @@ async fn main() -> Result<()> {
                     Err(e) => return Err(e.into()),
                 };
 
-                eprintln!(
+                status!(
                     "{}: {} spots, {} reads written",
                     style::header(&stats.accession),
                     style::count(stats.spots_read),
@@ -371,7 +374,7 @@ async fn main() -> Result<()> {
                 );
                 if !args.stdout {
                     for path in &stats.output_files {
-                        eprintln!("  wrote {}", style::path(path.display()));
+                        status!("  wrote {}", style::path(path.display()));
                     }
                 }
             }
@@ -545,7 +548,7 @@ async fn main() -> Result<()> {
                         .map(|r| by_acc.remove(&r.accession).flatten())
                         .collect();
                     let ena_hits = aligned.iter().filter(|v| v.is_some()).count();
-                    eprintln!(
+                    status!(
                         "ENA serves {} of {} accession(s); rest will use NCBI",
                         style::count(ena_hits),
                         style::count(resolved_all.len()),
@@ -789,7 +792,7 @@ async fn main() -> Result<()> {
                         "ena",
                     );
                     for path in &stats.output_files {
-                        eprintln!("  wrote {}", style::path(path.display()));
+                        status!("  wrote {}", style::path(path.display()));
                     }
                     completed_accessions.push(resolved.accession.clone());
                     continue;
@@ -801,7 +804,7 @@ async fn main() -> Result<()> {
                         resolved,
                         &pipeline_config,
                         |e| {
-                            eprintln!(
+                            status!(
                                 "{}: streaming failed ({e}); downloading the archive instead",
                                 style::header(&resolved.accession),
                             );
@@ -820,12 +823,12 @@ async fn main() -> Result<()> {
                     match result {
                         Ok(stats) => {
                             if stats.spots_read == 0 && stats.bytes_transferred == 0 {
-                                eprintln!(
+                                status!(
                                     "{}: outputs already exist, skipped (use --force to re-process)",
                                     style::header(&stats.accession),
                                 );
                             } else {
-                                eprintln!(
+                                status!(
                                     "{}: {} spots, {} reads written ({} of {} transferred)",
                                     style::header(&stats.accession),
                                     style::count(stats.spots_read),
@@ -836,7 +839,7 @@ async fn main() -> Result<()> {
                             }
                             if !args.stdout {
                                 for path in &stats.output_files {
-                                    eprintln!("  wrote {}", style::path(path.display()));
+                                    status!("  wrote {}", style::path(path.display()));
                                 }
                             }
                             completed_accessions.push(resolved.accession.clone());
@@ -931,12 +934,12 @@ async fn main() -> Result<()> {
                 }) {
                     Ok(stats) => {
                         if stats.spots_read == 0 && stats.bytes_transferred == 0 {
-                            eprintln!(
+                            status!(
                                 "{}: outputs already exist, skipped (use --force to re-process)",
                                 style::header(&stats.accession),
                             );
                         } else {
-                            eprintln!(
+                            status!(
                                 "{}: {} spots, {} reads written, {}",
                                 style::header(&stats.accession),
                                 style::count(stats.spots_read),
@@ -950,7 +953,7 @@ async fn main() -> Result<()> {
                         }
                         if !args.stdout {
                             for path in &stats.output_files {
-                                eprintln!("  wrote {}", style::path(path.display()));
+                                status!("  wrote {}", style::path(path.display()));
                             }
                         }
                         completed_accessions.push(resolved.accession.clone());
@@ -1061,6 +1064,8 @@ async fn main() -> Result<()> {
             // each local file as it is read; the others collect them so local
             // and remote rows share one header (or one JSON array).
             let delim_format = !matches!(args.format, InfoFormat::Table);
+            // Failures are reported and counted; the other rows still print.
+            let mut n_failed = 0usize;
             let mut local_entries: Vec<InfoEntry> = Vec::new();
             for p in &paths {
                 let path = std::path::Path::new(p);
@@ -1071,6 +1076,7 @@ async fn main() -> Result<()> {
                         let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or(p);
                         println!("{}", style::header(label));
                         eprintln!("  {} {message}", style::error_label("error:"));
+                        n_failed += 1;
                     }
                     Err(message) => {
                         let accession = path
@@ -1080,6 +1086,7 @@ async fn main() -> Result<()> {
                             .to_string();
                         eprintln!("{} {accession}: {message}", style::error_label("error:"));
                         local_entries.push(InfoEntry::Error { accession, message });
+                        n_failed += 1;
                     }
                 }
             }
@@ -1088,16 +1095,30 @@ async fn main() -> Result<()> {
                 if delim_format {
                     write_info_entries(args.format, &local_entries);
                 }
-                return Ok(());
+                return info_status(n_failed, paths.len());
             }
 
             let http_client = sracha_core::http::default_client();
             let client = SdlClient::with_client(http_client.clone());
-            let (run_accessions, _has_projects) = if args.prefer_ena {
-                resolve_to_runs_via_ena(&accessions, &client).await?
-            } else {
-                resolve_to_runs(&accessions, &client).await?
-            };
+            // One input at a time, so a bad one does not drop the others.
+            let mut run_accessions = Vec::new();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for input in &accessions {
+                let input = std::slice::from_ref(input);
+                let runs = if args.prefer_ena {
+                    resolve_to_runs_via_ena(input, &client).await
+                } else {
+                    resolve_to_runs(input, &client).await
+                };
+                match runs {
+                    Ok((runs, _)) => run_accessions.extend(runs),
+                    Err(e) => {
+                        eprintln!("{} {}: {e}", style::error_label("error:"), input[0]);
+                        failed.push((input[0].clone(), e.to_string()));
+                    }
+                }
+            }
+            dedup_preserving_order(&mut run_accessions);
 
             let sp = progress::Spinner::start(format!(
                 "Resolving {} accession(s)",
@@ -1105,33 +1126,47 @@ async fn main() -> Result<()> {
             ));
             // Use the same resolver as `get`/`fetch` so info reports the
             // actual download source (s3-direct vs sdl-s3/ncbi/gs)
-            // that sracha will pick up when downloading. Failures in the
-            // S3 probe fall through to SDL inside `resolve_accessions`,
-            // so per-accession errors are surfaced as a single bail.
-            let resolved = match resolve_accessions(
-                &run_accessions,
-                &client,
-                false, // prefer_sdl
-                true,  // need_run_info
-                sracha_core::sdl::FormatPreference::Sra,
-                sracha_core::s3::DEFAULT_PROBE_CONCURRENCY,
-            )
-            .await
-            {
+            // that sracha will pick up when downloading.
+            let lookup = async {
+                let format = sracha_core::sdl::FormatPreference::Sra;
+                let (mut resolved, unresolved) = resolve_accessions_lenient(
+                    &run_accessions,
+                    &client,
+                    false, // prefer_sdl
+                    true,  // need_run_info
+                    format,
+                    sracha_core::s3::DEFAULT_PROBE_CONCURRENCY,
+                )
+                .await?;
+                // `info` reports the MD5, so wait for it here.
+                if let Some(md5) = pending_md5(&resolved, &client, format) {
+                    fill_md5(&mut resolved, &md5).await?;
+                }
+                anyhow::Ok((resolved, unresolved))
+            };
+            let (resolved, unresolved) = match lookup.await {
                 Ok(r) => r,
+                // A request-level failure takes every run with it.
                 Err(e) => {
-                    sp.finish(format!(
-                        "Resolved {} accession(s) with errors",
-                        style::count(run_accessions.len()),
-                    ));
-                    eprintln!("{} {e}", style::error_label("error:"));
-                    return Ok(());
+                    let message = e.to_string();
+                    let all = run_accessions.iter().cloned();
+                    (Vec::new(), all.map(|a| (a, message.clone())).collect())
                 }
             };
             sp.finish(format!(
                 "Resolved {} accession(s)",
                 style::count(resolved.len()),
             ));
+            for (accession, message) in &unresolved {
+                // Resolver messages usually lead with the accession already.
+                let message = message
+                    .strip_prefix(&format!("{accession}: "))
+                    .unwrap_or(message);
+                eprintln!("{} {accession}: {message}", style::error_label("error:"));
+            }
+            failed.extend(unresolved);
+            n_failed += failed.len();
+            let n_total = paths.len() + resolved.len() + failed.len();
 
             // RunInfo only knows an average length split evenly across
             // LibraryLayout, which misreports runs with technical reads
@@ -1171,6 +1206,14 @@ async fn main() -> Result<()> {
                     .iter()
                     .map(|rec| InfoEntry::Record(Box::new(rec.clone()))),
             );
+            // Table mode has already reported failures on stderr.
+            if delim_format {
+                entries.extend(
+                    failed
+                        .into_iter()
+                        .map(|(accession, message)| InfoEntry::Error { accession, message }),
+                );
+            }
 
             match args.format {
                 InfoFormat::Table => {
@@ -1188,7 +1231,7 @@ async fn main() -> Result<()> {
 
             if args.prefer_ena {
                 if delim_format {
-                    eprintln!(
+                    status!(
                         "{} --prefer-ena is ignored with --format tsv/csv/json",
                         style::warn_label("warning:"),
                     );
@@ -1200,7 +1243,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            Ok(())
+            info_status(n_failed, n_total)
         }
         Command::Validate(args) => {
             use sracha_core::accession;
@@ -1472,7 +1515,7 @@ fn transfer_phrase(bytes_transferred: u64, total: u64, source: &str) -> String {
 /// The one transfer summary line: `ACC: <size> downloaded|cached|resumed ...`.
 /// `get`'s decode summary reuses [`transfer_phrase`] for its tail.
 fn report_transfer(acc: &str, bytes_transferred: u64, total: u64, source: &str) {
-    eprintln!(
+    status!(
         "{}: {}",
         style::header(acc),
         transfer_phrase(bytes_transferred, total, source),
@@ -1572,6 +1615,14 @@ fn dedup_preserving_order(accessions: &mut Vec<String>) -> usize {
     let mut seen = std::collections::HashSet::new();
     accessions.retain(|acc| seen.insert(acc.clone()));
     before - accessions.len()
+}
+
+/// `info`'s exit status, after every row it could produce has been written.
+fn info_status(n_failed: usize, n_total: usize) -> Result<()> {
+    if n_failed > 0 {
+        anyhow::bail!("{n_failed} of {n_total} accession(s) failed");
+    }
+    Ok(())
 }
 
 /// Write `entries` in a machine-readable `info` format to stdout.
@@ -1950,38 +2001,6 @@ fn print_info_table(entries: &[InfoEntry<'_>], size_overrides: Option<&[u64]>) {
 /// Size threshold (in bytes) above which downloads require `--yes` confirmation.
 const LARGE_DOWNLOAD_THRESHOLD: u64 = 100 * 1024 * 1024 * 1024; // 100 GiB
 
-/// Resolve accessions with direct S3 probing, falling back to SDL per-accession.
-///
-/// When `prefer_sdl` is `true`, skips S3 and uses SDL directly (current behavior).
-/// When `need_run_info` is `true`, fetches read structure metadata via EUtils
-/// for FASTQ conversion (needed by the `get` command).
-/// When `format` is `Sralite`, skips S3 (SRA-lite files are not on the ODP bucket).
-async fn resolve_accessions(
-    run_accessions: &[String],
-    client: &SdlClient,
-    prefer_sdl: bool,
-    need_run_info: bool,
-    format: sracha_core::sdl::FormatPreference,
-    head_concurrency: usize,
-) -> Result<Vec<ResolvedAccession>> {
-    let (mut resolved, unresolved) = resolve_accessions_lenient(
-        run_accessions,
-        client,
-        prefer_sdl,
-        need_run_info,
-        format,
-        head_concurrency,
-    )
-    .await?;
-    if let Some((_, message)) = unresolved.into_iter().next() {
-        anyhow::bail!("{message}");
-    }
-    if let Some(lookup) = pending_md5(&resolved, client, format) {
-        fill_md5(&mut resolved, &lookup).await?;
-    }
-    Ok(resolved)
-}
-
 /// The SDL lookup for resolved runs that have no MD5: large SRA files are S3
 /// multipart uploads, whose ETags are not MD5s. The direct S3 URL is kept;
 /// only the authoritative digest comes from SDL, in one batched request made
@@ -2030,10 +2049,16 @@ async fn fill_md5(resolved: &mut [ResolvedAccession], lookup: &Md5Lookup) -> Res
     Ok(())
 }
 
-/// Like [`resolve_accessions`], but an accession that cannot be resolved
-/// (SDL 404, no SRA file) is returned in the second vector as
-/// `(accession, message)` instead of failing the whole batch. Request-level
-/// failures (network, SDL unreachable) still return `Err`.
+/// Resolve accessions with direct S3 probing, falling back to SDL per-accession.
+///
+/// When `prefer_sdl` is `true`, skips S3 and uses SDL directly (current behavior).
+/// When `need_run_info` is `true`, fetches read structure metadata via EUtils
+/// for FASTQ conversion (needed by the `get` command).
+/// When `format` is `Sralite`, skips S3 (SRA-lite files are not on the ODP bucket).
+///
+/// An accession that cannot be resolved (SDL 404, no SRA file) is returned in
+/// the second vector as `(accession, message)` instead of failing the whole
+/// batch. Request-level failures (network, SDL unreachable) still return `Err`.
 async fn resolve_accessions_lenient(
     run_accessions: &[String],
     client: &SdlClient,
@@ -2186,7 +2211,7 @@ fn check_download_confirmation(
     }
 
     // For confirmed project downloads, still show the table for visibility.
-    if has_projects {
+    if has_projects && !sracha_core::util::is_quiet() {
         eprintln!();
         print_info_table(&entries, Some(sizes));
         eprintln!();

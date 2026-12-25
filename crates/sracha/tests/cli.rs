@@ -29,6 +29,23 @@ fn shared_fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[test]
+fn info_failures_exit_nonzero_and_keep_their_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let corrupt = dir.path().join("corrupt.sra");
+    std::fs::write(&corrupt, b"not a KAR archive").unwrap();
+    // Neither input reaches the network: one is a bad file, one does not parse.
+    bin()
+        .args(["-q", "info", "--format", "json"])
+        .arg(&corrupt)
+        .arg("notanaccession")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(r#""accession": "corrupt""#))
+        .stdout(predicate::str::contains(r#""accession": "notanaccession""#))
+        .stderr(predicate::str::contains("2 of 2 accession(s) failed"));
+}
+
 // ---------------------------------------------------------------------------
 // Parsing / help
 // ---------------------------------------------------------------------------
