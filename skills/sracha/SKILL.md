@@ -32,7 +32,7 @@ Status messages go to stderr, so stdout can be piped to `jq`.
 | FASTQ, the usual case | `sracha get ACC -O dir` |
 | A peek, or a subsample from the start | `sracha get ACC -X 100000 -O dir` |
 | Keep the archive, convert more than once | `sracha fetch ACC -O dir`, then `sracha fastq dir/ACC.sra -O out` |
-| Stream into an aligner | `sracha get ACC -Z \| bwa mem -p ref.fa -` |
+| Stream into an aligner | `sracha get ACC --split interleaved -Z \| bwa mem -p ref.fa -` |
 | ENA's FASTQ, NCBI as fallback | `sracha get ACC --prefer-ena` |
 | ENA's FASTQ or nothing | `sracha get ACC --ena-only` |
 

@@ -217,11 +217,11 @@ sracha fastq SRR28588231.sra --fasta
 
 ## Piping to stdout
 
-Use `-Z` to write interleaved output to stdout, useful for piping
+Use `--split interleaved -Z` to write interleaved output to stdout, for piping
 into other tools:
 
 ```bash
-sracha get SRR28588231 -Z | bwa mem -p ref.fa -
+sracha get SRR28588231 --split interleaved -Z | bwa mem -p ref.fa -
 ```
 
 See [Streaming Alignment](alignment.md) for a complete walkthrough
