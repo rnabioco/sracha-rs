@@ -59,11 +59,12 @@ args=(fastq "$SRA" -t "$THREADS" -f --no-progress --refseq-cache "$WORK/refseq")
 
 for rep in $(seq "$REPS"); do
     for v in $VARIANTS; do
+        # sracha, not the shell, expands the defline variables.
+        # shellcheck disable=SC2016
         case $v in
         gzip) extra=(-O "$WORK/out") ;;
         plain) extra=(-O "$WORK/out" --no-gzip) ;;
         null) extra=(-Z --split interleaved) ;;
-        # shellcheck disable=SC2016 # sracha expands these, not the shell
         nonames) extra=(-Z --split interleaved --seq-defline '@$ac.$si' --qual-defline '+') ;;
         esac
         python3 -I "$SAMPLE" "$TSV" "$v:$rep" -- "$SRACHA" "${args[@]}" "${extra[@]}" \
