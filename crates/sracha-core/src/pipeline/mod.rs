@@ -46,6 +46,7 @@ pub use config::{PipelineConfig, PipelineStats};
 // ---------------------------------------------------------------------------
 
 mod blob_decode;
+mod file_thread;
 mod marker;
 mod object;
 pub mod refseq;
@@ -53,6 +54,7 @@ mod validate;
 use blob_decode::{
     BlobDecodeCtx, RawBlobData, decode_blob_to_fastq, decode_raw, decode_zip_encoding,
 };
+use file_thread::FileThread;
 use marker::{
     StatsEntry, check_completion_marker, marker_path, write_completion_marker, write_stats_file,
 };
@@ -173,17 +175,19 @@ pub(crate) fn make_styled_pb(total: u64, template: &str, prefix: &str) -> indica
 enum OutputWriter {
     Gz(ParGzWriter<std::io::BufWriter<std::fs::File>>),
     Zstd(zstd::stream::write::Encoder<'static, std::io::BufWriter<std::fs::File>>),
-    Plain(std::io::BufWriter<std::fs::File>),
+    Plain(FileThread),
     Stdout(std::io::BufWriter<std::io::Stdout>),
 }
 
 impl OutputWriter {
-    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+    /// Write a chunk the caller is done with: taking it by value lets plain
+    /// output hand it to the file's thread without copying.
+    fn write_owned(&mut self, data: Vec<u8>) -> std::io::Result<()> {
         match self {
-            OutputWriter::Gz(w) => w.write_all(data),
-            OutputWriter::Zstd(w) => w.write_all(data),
-            OutputWriter::Plain(w) => w.write_all(data),
-            OutputWriter::Stdout(w) => w.write_all(data),
+            OutputWriter::Gz(w) => w.write_all(&data),
+            OutputWriter::Zstd(w) => w.write_all(&data),
+            OutputWriter::Plain(w) => w.write_owned(data),
+            OutputWriter::Stdout(w) => w.write_all(&data),
         }
     }
 
@@ -197,10 +201,7 @@ impl OutputWriter {
                 w.finish()?;
                 Ok(())
             }
-            OutputWriter::Plain(mut w) => {
-                w.flush()?;
-                Ok(())
-            }
+            OutputWriter::Plain(w) => w.finish(),
             OutputWriter::Stdout(mut w) => {
                 w.flush()?;
                 Ok(())
@@ -252,7 +253,7 @@ fn create_output_writer_for_slot(
                 .map_err(|e| Error::Pipeline(format!("zstd threads: {e}")))?;
             OutputWriter::Zstd(encoder)
         }
-        CompressionMode::None => OutputWriter::Plain(buf),
+        CompressionMode::None => OutputWriter::Plain(FileThread::spawn(buf)?),
     };
 
     Ok((writer, final_path, tmp_path))
@@ -799,7 +800,7 @@ fn decode_and_write_archive<R: std::io::Read + std::io::Seek>(
                     // One write_all per (slot, blob) instead of per record —
                     // orders of magnitude fewer write calls, and the Vec<u8>
                     // allocation happens at most 4× per blob, not per record.
-                    for slot_out in &slot_outputs {
+                    for slot_out in slot_outputs {
                         let writer = if let Some(sw) = stdout_writer_ref {
                             sw
                         } else {
@@ -819,7 +820,7 @@ fn decode_and_write_archive<R: std::io::Read + std::io::Seek>(
                             }
                         };
 
-                        writer.write_all(&slot_out.bytes).map_err(Error::Io)?;
+                        writer.write_owned(slot_out.bytes).map_err(Error::Io)?;
                         *reads_written_ref += slot_out.records;
                         *per_slot_counts_ref.entry(slot_out.slot).or_insert(0) += slot_out.records;
                     }
@@ -2143,13 +2144,13 @@ fn run_fastq_csra(
                 while let Ok(chunk) = rx.recv() {
                     for (slot, bytes, records) in chunk {
                         if let Some(ref mut sw) = stdout_writer {
-                            sw.write_all(&bytes).map_err(Error::Io)?;
+                            sw.write_owned(bytes).map_err(Error::Io)?;
                         } else {
                             get_writer(slot, &mut writers, &mut output_paths)?;
                             writers
                                 .get_mut(&slot)
                                 .unwrap()
-                                .write_all(&bytes)
+                                .write_owned(bytes)
                                 .map_err(Error::Io)?;
                         }
                         written += records;
@@ -2210,13 +2211,13 @@ fn run_fastq_csra(
             spots_read += (e - s) as u64;
             for (slot, bytes, records) in chunk {
                 if let Some(ref mut sw) = stdout_writer {
-                    sw.write_all(&bytes).map_err(Error::Io)?;
+                    sw.write_owned(bytes).map_err(Error::Io)?;
                 } else {
                     get_writer(slot, &mut writers, &mut output_paths)?;
                     writers
                         .get_mut(&slot)
                         .unwrap()
-                        .write_all(&bytes)
+                        .write_owned(bytes)
                         .map_err(Error::Io)?;
                 }
                 reads_written += records;
