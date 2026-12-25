@@ -1219,7 +1219,7 @@ async fn main() -> Result<()> {
                 InfoFormat::Table => {
                     if entries.len() > 1 {
                         // Project/multi-accession: summary table.
-                        print_info_table(&entries, None);
+                        print_info_table(&entries);
                     } else if let Some(rec) = records.first() {
                         print_resolved(rec);
                     }
@@ -1845,14 +1845,13 @@ fn print_ena_section(accession: &str, resolved: Option<&sracha_core::ena::EnaRes
     }
 }
 
-/// Print a compact table for multiple accessions. Errored entries appear
-/// as rows with an `error` status (other columns dashed) and the error
-/// message is printed beneath the table.
+/// Render a compact table for multiple accessions. Errored entries appear
+/// as rows with an `error` status (other columns dashed).
 /// `size_overrides`, when given, is positionally aligned with `entries` and
 /// replaces the `.sra` size in the Size column and the total. Used so the
 /// confirmation table reflects ENA FASTQ sizes on the `--prefer-ena` path
 /// instead of archives that will never be downloaded.
-fn print_info_table(entries: &[InfoEntry<'_>], size_overrides: Option<&[u64]>) {
+fn info_table(entries: &[InfoEntry<'_>], size_overrides: Option<&[u64]>) -> String {
     use tabled::builder::Builder;
     use tabled::settings::object::{Columns, Rows};
     use tabled::settings::style::HorizontalLine;
@@ -1988,7 +1987,12 @@ fn print_info_table(entries: &[InfoEntry<'_>], size_overrides: Option<&[u64]>) {
         .with(Modify::new(Columns::new(1..=1)).with(Alignment::right()))
         .with(Modify::new(Columns::new(6..=6)).with(Alignment::right()));
 
-    println!("{table}");
+    table.to_string()
+}
+
+/// Print the `info` summary table to stdout, with error details beneath it.
+fn print_info_table(entries: &[InfoEntry<'_>]) {
+    println!("{}", info_table(entries, None));
 
     // Error details below the table so the user can act on each failure.
     for entry in entries {
@@ -2172,6 +2176,12 @@ async fn resolve_accessions_lenient(
     Ok((resolved, unresolved))
 }
 
+/// Show what `get`/`fetch` is about to download. It goes to stderr, since
+/// stdout may be carrying records (`get -Z`), and `-q` suppresses it.
+fn show_download_table(entries: &[InfoEntry<'_>], sizes: &[u64]) {
+    status!("\n{}\n", info_table(entries, Some(sizes)));
+}
+
 /// Check whether confirmation is needed before downloading.
 ///
 /// Project downloads (SRP/PRJNA/etc.) always require `--yes` confirmation.
@@ -2191,9 +2201,7 @@ fn check_download_confirmation(
     let entries: Vec<InfoEntry> = resolved.iter().map(InfoEntry::Ok).collect();
 
     if has_projects && !yes {
-        eprintln!();
-        print_info_table(&entries, Some(sizes));
-        eprintln!();
+        show_download_table(&entries, sizes);
         anyhow::bail!(
             "project downloads require confirmation -- rerun with --yes / -y to proceed ({})",
             format_size(total_size),
@@ -2201,9 +2209,7 @@ fn check_download_confirmation(
     }
 
     if total_size > LARGE_DOWNLOAD_THRESHOLD && !yes {
-        eprintln!();
-        print_info_table(&entries, Some(sizes));
-        eprintln!();
+        show_download_table(&entries, sizes);
         anyhow::bail!(
             "total download size {} exceeds 100 GiB -- rerun with --yes / -y to confirm",
             format_size(total_size),
@@ -2211,10 +2217,8 @@ fn check_download_confirmation(
     }
 
     // For confirmed project downloads, still show the table for visibility.
-    if has_projects && !sracha_core::util::is_quiet() {
-        eprintln!();
-        print_info_table(&entries, Some(sizes));
-        eprintln!();
+    if has_projects {
+        show_download_table(&entries, sizes);
     }
 
     Ok(())
@@ -2522,6 +2526,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("disk space"), "{err}");
+    }
+
+    /// `get -Z` puts records on stdout, so the table shown around the
+    /// confirmation must not land there. `println!` cannot be captured
+    /// in-process, so this re-runs itself as a child and reads its streams.
+    #[test]
+    fn confirmation_table_goes_to_stderr_and_honors_quiet() {
+        const CHILD: &str = "SRACHA_TEST_TABLE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            sracha_core::util::set_quiet(mode.starts_with("quiet"));
+            let resolved = vec![make_resolved_acc("SRRTABLE", 1000)];
+            let yes = !mode.ends_with("unconfirmed");
+            let result = check_download_confirmation(&resolved, &[1000], yes, true);
+            assert_eq!(result.is_ok(), yes);
+            return;
+        }
+        for mode in [
+            "confirmed",
+            "unconfirmed",
+            "quiet-confirmed",
+            "quiet-unconfirmed",
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::confirmation_table_goes_to_stderr_and_honors_quiet",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{mode}: {stdout}{stderr}");
+            assert!(stdout.contains("1 passed"), "{mode}: child did not run");
+            assert!(!stdout.contains("SRRTABLE"), "{mode}: {stdout}");
+            assert_eq!(
+                stderr.contains("SRRTABLE"),
+                !mode.starts_with("quiet"),
+                "{mode}: {stderr}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -282,3 +282,24 @@ fn get_rerun_skips_completed_accession() {
         .stderr(predicate::str::contains("outputs already exist"));
     assert_eq!(std::fs::read(&r1).unwrap(), first, "outputs untouched");
 }
+
+/// A confirmed project download shows a summary table; with `-Z` it must not
+/// be mixed into the records.
+#[test]
+#[ignore] // network: resolves SRP254688 (10 runs) and reads 5 spots of each
+fn get_project_stdout_holds_only_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let assert = bin()
+        .current_dir(tmp.path())
+        .args(["get", "SRP254688", "-y", "-Z", "--split", "interleaved"])
+        .args(["-X", "5", "--no-progress"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(!lines.is_empty() && lines.len().is_multiple_of(4));
+    for record in lines.chunks(4) {
+        assert!(record[0].starts_with('@'), "not a record: {:?}", record[0]);
+        assert!(record[2].starts_with('+'), "not a record: {:?}", record[2]);
+    }
+}
