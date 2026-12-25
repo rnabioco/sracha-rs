@@ -269,8 +269,10 @@ sracha get SRR28588231 --keep-sra -O /data/
 ## Download behavior
 
 Downloads are resumable by default — if a transfer is interrupted,
-re-running the same command picks up where it left off. To force
-a fresh download:
+re-running the same command picks up where it left off. `fetch` and
+ENA downloads keep the unfinished file as `<name>.partial` and rename it once
+it is complete and verified, so a file under its final name is never
+half-written. To force a fresh download of an unfinished file:
 
 ```bash
 sracha fetch SRR28588231 --no-resume
