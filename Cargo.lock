@@ -2210,7 +2210,7 @@ checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "sracha"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "sracha-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "sracha-vdb"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "byteorder",
  "crc-fast",

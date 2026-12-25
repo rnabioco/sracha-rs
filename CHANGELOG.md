@@ -2,6 +2,30 @@
 
 <!-- towncrier release notes start -->
 
+## 0.14.0 (2026-12-25)
+
+### Features
+
+- Added an agent skill, `skills/sracha/SKILL.md`, covering how to check, download, verify and inspect runs with sracha. ([#254](https://github.com/rnabioco/sracha-rs/issues/254))
+
+### Performance
+
+- Decoding is no longer quadratic when `READ_LEN` is stored in a few very large blobs, as in some BGISEQ runs: the first 4M spots of SRR18959644 decode in 3 s instead of 158 s. ([#251](https://github.com/rnabioco/sracha-rs/issues/251))
+- Linux (musl) release binaries use mimalloc, cutting wall time by about 14% for gzip output and 20% for decoding to stdout. ([#252](https://github.com/rnabioco/sracha-rs/issues/252))
+- `get` and `fetch` no longer wait for the SDL MD5 lookup before downloading: it runs alongside the transfer and the archive is still verified before decode, and `get -X` runs read over range requests skip it. ([#271](https://github.com/rnabioco/sracha-rs/issues/271))
+- Faster decode: the per-blob CRC32 check now uses carry-less multiply, cutting decode CPU time by about a quarter to a third for uncompressed output and about 5% with gzip on one HiSeq run. ([#272](https://github.com/rnabioco/sracha-rs/issues/272))
+- Uncompressed output (`--no-gzip`) writes each output file on its own thread. Converting a paired run to BeeGFS or to page-cache-sized local output finishes about 20-35% sooner; runs limited by local disk speed are unchanged. ([#280](https://github.com/rnabioco/sracha-rs/issues/280))
+
+### Fixes
+
+- `get -X` now repeats the download-size confirmation and free-space check before falling back to a full download when streaming fails, and slow range requests are no longer cut off after 60 s. ([#269](https://github.com/rnabioco/sracha-rs/issues/269))
+- `sracha info` now exits non-zero when an accession fails, and still prints the other rows plus an error entry for the failed one (#255). `-q` now silences status messages and progress bars (#256). ([#270](https://github.com/rnabioco/sracha-rs/issues/270))
+- `sracha fastq` now exits non-zero when an input file does not exist, after processing the remaining inputs. ([#277](https://github.com/rnabioco/sracha-rs/issues/277))
+- The download summary table shown by `get` and `fetch` now goes to stderr, so it no longer corrupts `get -Z` output, and `-q` suppresses it. ([#278](https://github.com/rnabioco/sracha-rs/issues/278))
+- `sracha fastq` now deletes its `.partial` outputs on Ctrl-C, skips any remaining inputs and exits 130; a second Ctrl-C force quits. ([#282](https://github.com/rnabioco/sracha-rs/issues/282))
+- `sracha fetch` and ENA FASTQ downloads write `<name>.partial` and rename it once verified, so an interrupted run no longer leaves an incomplete file under the final name; partials left by earlier releases are still resumed. Ctrl-C on `fetch` exits 130 and a second one force quits. ([#284](https://github.com/rnabioco/sracha-rs/issues/284))
+
+
 ## 0.13.0 (2026-12-23)
 
 ### Features
