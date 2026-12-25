@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 
 use crate::compress::{DEFAULT_BLOCK_SIZE, ParGzWriter};
-use crate::download::{DownloadConfig, TransferRetryPolicy, download_file_with_retries};
+use crate::download::{DownloadConfig, TransferRetryPolicy, download_file_staged};
 use crate::error::{Error, Result};
 use crate::fastq::{
     CompressionMode, FastqConfig, IntegrityDiag, OutputSlot, QUALITY_HISTOGRAM_BINS, SplitMode,
@@ -60,7 +60,7 @@ use marker::{
 };
 pub use object::{
     DownloadOutcome, ObjectTransfer, download_sra_object, download_sra_object_with,
-    vdbcache_path_for,
+    fetch_sra_object_with, vdbcache_path_for,
 };
 pub use validate::{ValidationResult, run_validate};
 
@@ -2423,14 +2423,15 @@ fn remove_temp_vdbcache(temp_sra: &std::path::Path) {
 
 /// Download pre-computed ENA FASTQ.gz files directly — no VDB decode involved.
 ///
-/// Each file listed in `ena` is fetched via [`download_file`] (parallel chunked
-/// HTTP + resume + MD5 verify) to its final output path. The caller guarantees
+/// Each file listed in `ena` is fetched via [`download_file_staged`] (parallel
+/// chunked HTTP + resume + MD5 verify, renamed to its final output path once
+/// complete). The caller guarantees
 /// the pipeline config is compatible (gzip + split-3/split-files + no fasta +
 /// no stdout); incompatible configs should be routed to [`download_sra`] +
 /// [`decode_sra`] instead.
 ///
-/// On cancellation, any partially-written output files are left on disk so the
-/// `download_file` resume machinery can finish them on the next run.
+/// On cancellation, the `.partial` file is left on disk so the next run can
+/// finish it.
 pub async fn download_ena_fastq(
     ena: &crate::ena::EnaResolved,
     config: &PipelineConfig,
@@ -2491,7 +2492,7 @@ pub async fn download_ena_fastq(
         // ENA outages outlast the per-chunk retry budget, so re-enter the
         // transfer (resuming from the sidecar) rather than losing a
         // near-complete multi-GiB download to one bad minute.
-        let dl_future = download_file_with_retries(
+        let dl_future = download_file_staged(
             &urls,
             file.size,
             Some(&file.md5),
@@ -2523,7 +2524,7 @@ pub async fn download_ena_fastq(
                     "warning: {accession}: ENA transfer failed after all resume attempts \
                      ({e}); partial download and resume state kept at {} — re-run with \
                      --prefer-ena to pick up where it left off",
-                    target.display(),
+                    crate::download::partial_path(&target).display(),
                 );
                 return Err(e);
             }

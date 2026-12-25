@@ -133,6 +133,13 @@ companion (split-archive cSRA) it is saved beside the archive as
 the same companion, so both commands report each transfer as `downloaded`,
 `resumed` or `cached`.
 
+A file appears under its final name only once it is complete and verified.
+Until then it is `<name>.partial` (for example `SRR28588231.sra.partial`),
+with a `.sracha-progress` sidecar for large files. Ctrl-C, a kill or a failed
+transfer leaves both in place, and the next run resumes them. Ctrl-C exits 130
+without starting the remaining accessions. The ENA FASTQ files of
+`--prefer-ena` and `get --ena-only` are written the same way.
+
 ```
 sracha fetch [OPTIONS] [ACCESSION]...
 ```

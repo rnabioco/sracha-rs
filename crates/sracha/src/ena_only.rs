@@ -4,8 +4,7 @@
 //! a failure instead of being converted from the SRA archive, so one output
 //! directory never mixes the two sources.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use sracha_core::ena::{self, EnaResolved};
@@ -98,15 +97,7 @@ pub(crate) async fn run(args: &cli::GetArgs) -> Result<()> {
         crate::check_disk_space(total, &args.output_dir)?;
     }
 
-    let cancelled = Arc::new(AtomicBool::new(false));
-    {
-        let cancelled = cancelled.clone();
-        tokio::spawn(async move {
-            tokio::signal::ctrl_c().await.ok();
-            eprintln!("\nInterrupted -- partial downloads are kept for the next run.");
-            cancelled.store(true, Ordering::SeqCst);
-        });
-    }
+    let cancelled = crate::cancel_on_ctrl_c();
 
     let mut config = args.pipeline_config(split_mode, compression);
     config.connections = cli::connections_or_default(args.connections);
@@ -143,6 +134,7 @@ pub(crate) async fn run(args: &cli::GetArgs) -> Result<()> {
     }
 
     if cancelled.load(Ordering::Relaxed) {
+        eprintln!("Interrupted -- partial downloads are kept for the next run.");
         std::process::exit(130);
     }
     if !failed.is_empty() {

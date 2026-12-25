@@ -89,201 +89,16 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Fetch(args) => {
-            let raw = collect_accessions(&args.accessions, args.accession_list.as_deref())?;
-            let http_client = sracha_core::http::default_client();
-            let client = SdlClient::with_client(http_client.clone());
-            let (run_accessions, has_projects) = if args.prefer_ena {
-                resolve_to_runs_via_ena(&raw, &client).await?
-            } else {
-                resolve_to_runs(&raw, &client).await?
-            };
-
-            // ENA fast path for fetch: when --prefer-ena is set, download ENA
-            // FASTQ.gz files directly instead of the SRA binary. We query ENA
-            // before SDL so we can skip the SRA resolve entirely for hits.
-            let ena_results: Vec<Option<sracha_core::ena::EnaResolved>> = if args.prefer_ena {
-                let sp = progress::Spinner::start(format!(
-                    "Querying ENA filereport for {} accession(s)",
-                    style::count(run_accessions.len()),
-                ));
-                let pairs = sracha_core::ena::resolve_ena_many(&http_client, &run_accessions).await;
-                let hits = pairs.iter().filter(|(_, v)| v.is_some()).count();
-                sp.finish(format!(
-                    "ENA serves {} of {} accession(s); rest will use NCBI",
-                    style::count(hits),
-                    style::count(run_accessions.len()),
-                ));
-                pairs.into_iter().map(|(_, v)| v).collect()
-            } else {
-                vec![None; run_accessions.len()]
-            };
-
-            tokio::fs::create_dir_all(&args.output_dir).await?;
-
-            // Preflight the ENA set. These runs are downloaded below and then
-            // filtered out of `ncbi_accessions`, so without this they would
-            // reach the disk check that runs later — a full-ENA fetch would
-            // get no preflight at all. The NCBI check further down re-stats
-            // the filesystem, by which point these files are on disk, so the
-            // two checks compose rather than double-count.
-            let ena_bytes: u64 = ena_results.iter().flatten().map(|e| e.total_size).sum();
-            if ena_bytes > 0 && !args.no_disk_check {
-                check_disk_space(ena_bytes, &args.output_dir)?;
-            }
-
-            // Handle ENA hits first (pure HTTP, no SDL involvement).
-            for (i, acc) in run_accessions.iter().enumerate() {
-                let Some(ena) = &ena_results[i] else {
-                    continue;
-                };
-                let dl_config = sracha_core::download::DownloadConfig {
-                    // ENA serves from a single Apache host; cap concurrency and
-                    // skip the S3-tuned auto-scale floor to avoid connection
-                    // limits. --connections may still lower it further.
-                    connections: cli::connections_or_default(args.connections)
-                        .min(sracha_core::ena::ENA_MAX_CONNECTIONS),
-                    auto_scale_connections: false,
-                    force: args.force,
-                    validate: !args.no_validate,
-                    progress: !args.no_progress,
-                    resume: !args.no_resume,
-                    client: Some(http_client.clone()),
-                    ..Default::default()
-                };
-                for file in &ena.fastq_files {
-                    // ENA always serves numeric-suffixed gzip FASTQ.
-                    let name = sracha_core::fastq::output_filename(
-                        acc,
-                        file.slot,
-                        false,
-                        &sracha_core::fastq::CompressionMode::Gzip { level: 6 },
-                        sracha_core::fastq::PairedSuffix::Numeric,
-                    );
-                    let out = args.output_dir.join(&name);
-                    tracing::info!(
-                        "{acc}: downloading ENA FASTQ {} ({}) to {}",
-                        file.url,
-                        format_size(file.size),
-                        out.display(),
-                    );
-                    // ENA outages outlast the per-chunk retry budget, so
-                    // re-enter the transfer (resuming from the sidecar)
-                    // rather than losing a near-complete download.
-                    let transferred = match sracha_core::download::download_file_with_retries(
-                        std::slice::from_ref(&file.url),
-                        file.size,
-                        Some(&file.md5),
-                        &out,
-                        &dl_config,
-                        &sracha_core::download::TransferRetryPolicy::default(),
-                    )
-                    .await
-                    {
-                        Ok(r) => r.bytes_transferred,
-                        Err(e) => {
-                            // Partial file + sidecar are preserved by download_file;
-                            // re-running resumes rather than starting over.
-                            eprintln!(
-                                "{}: ENA transfer failed after all resume attempts ({e}); \
-                             partial download and resume state kept at {} — re-run with \
-                             --prefer-ena to pick up where it left off",
-                                style::header(acc),
-                                style::path(out.display()),
-                            );
-                            return Err(e.into());
-                        }
-                    };
-                    report_transfer(acc, transferred, file.size, "ena");
-                    status!("  wrote {}", style::path(out.display()));
+            let cancelled = cancel_on_ctrl_c();
+            // Dropping the download keeps its `.partial` file and sidecar for
+            // the next run; exiting skips the remaining inputs.
+            tokio::select! {
+                result = fetch(args) => result,
+                () = cancel_requested(&cancelled) => {
+                    eprintln!("Interrupted -- partial downloads are kept for the next run.");
+                    std::process::exit(130);
                 }
             }
-
-            // Resolve the remaining accessions (non-ENA) via SDL as before.
-            let ncbi_accessions: Vec<String> = run_accessions
-                .iter()
-                .zip(ena_results.iter())
-                .filter(|(_, ena)| ena.is_none())
-                .map(|(acc, _)| acc.clone())
-                .collect();
-
-            if ncbi_accessions.is_empty() {
-                return Ok(());
-            }
-
-            let sp = progress::Spinner::start(format!(
-                "Resolving {} accession(s)",
-                style::count(ncbi_accessions.len()),
-            ));
-            let (resolved_all, unresolved) = resolve_accessions_lenient(
-                &ncbi_accessions,
-                &client,
-                args.prefer_sdl,
-                false,
-                args.format.into(),
-                sracha_core::s3::DEFAULT_PROBE_CONCURRENCY,
-            )
-            .await?;
-            if let Some((_, message)) = unresolved.into_iter().next() {
-                anyhow::bail!("{message}");
-            }
-            let md5_lookup = pending_md5(&resolved_all, &client, args.format.into());
-            sp.finish(format!(
-                "Resolved {} accession(s)",
-                style::count(resolved_all.len()),
-            ));
-            // Only NCBI-served runs reach here; the ENA set was checked and
-            // downloaded above, so `available_space` already reflects it.
-            // `fetch` keeps the archive and decodes nothing, so the archive
-            // size is the whole requirement.
-            let sizes = expected_bytes_each(&resolved_all, &[], SraDisposition::KeepArchive);
-            check_download_confirmation(&resolved_all, &sizes, args.yes, has_projects)?;
-            if !args.no_disk_check {
-                check_disk_space(
-                    peak_disk_bytes(&sizes, SraDisposition::KeepArchive),
-                    &args.output_dir,
-                )?;
-            }
-
-            let dl_config = sracha_core::download::DownloadConfig {
-                connections: cli::connections_or_default(args.connections),
-                auto_scale_connections: cli::auto_scale_connections(args.connections),
-                force: args.force,
-                validate: !args.no_validate,
-                progress: !args.no_progress,
-                resume: !args.no_resume,
-                client: Some(http_client.clone()),
-                ..Default::default()
-            };
-            for resolved in &resolved_all {
-                let acc = &resolved.accession;
-                let output_path = args.output_dir.join(format!("{acc}.sra"));
-                let outcome = sracha_core::pipeline::download_sra_object_with(
-                    resolved,
-                    &output_path,
-                    &dl_config,
-                    md5_lookup.as_ref().map(|l| l.for_accession(acc)).as_ref(),
-                )
-                .await?;
-                report_transfer(
-                    acc,
-                    outcome.archive.bytes_transferred,
-                    outcome.archive.size,
-                    &outcome.archive.service,
-                );
-                status!("  wrote {}", style::path(outcome.archive.path.display()));
-                // Split-archive cSRA keeps REFERENCE / alignment columns in a
-                // `.sra.vdbcache` that `sracha fastq` finds next to the .sra.
-                if let Some(vdb) = &outcome.vdbcache {
-                    report_transfer(
-                        &format!("{acc} vdbcache"),
-                        vdb.bytes_transferred,
-                        vdb.size,
-                        &vdb.service,
-                    );
-                    status!("  wrote {}", style::path(vdb.path.display()));
-                }
-            }
-            Ok(())
         }
         Command::Fastq(args) => {
             let format_label = if args.fasta { "FASTA" } else { "FASTQ" };
@@ -1416,6 +1231,205 @@ async fn main() -> Result<()> {
         }
         Command::Vdb(args) => vdb_cmd::run(args.cmd).await,
     }
+}
+
+/// `sracha fetch`.
+async fn fetch(args: cli::FetchArgs) -> Result<()> {
+    let raw = collect_accessions(&args.accessions, args.accession_list.as_deref())?;
+    let http_client = sracha_core::http::default_client();
+    let client = SdlClient::with_client(http_client.clone());
+    let (run_accessions, has_projects) = if args.prefer_ena {
+        resolve_to_runs_via_ena(&raw, &client).await?
+    } else {
+        resolve_to_runs(&raw, &client).await?
+    };
+
+    // ENA fast path for fetch: when --prefer-ena is set, download ENA
+    // FASTQ.gz files directly instead of the SRA binary. We query ENA
+    // before SDL so we can skip the SRA resolve entirely for hits.
+    let ena_results: Vec<Option<sracha_core::ena::EnaResolved>> = if args.prefer_ena {
+        let sp = progress::Spinner::start(format!(
+            "Querying ENA filereport for {} accession(s)",
+            style::count(run_accessions.len()),
+        ));
+        let pairs = sracha_core::ena::resolve_ena_many(&http_client, &run_accessions).await;
+        let hits = pairs.iter().filter(|(_, v)| v.is_some()).count();
+        sp.finish(format!(
+            "ENA serves {} of {} accession(s); rest will use NCBI",
+            style::count(hits),
+            style::count(run_accessions.len()),
+        ));
+        pairs.into_iter().map(|(_, v)| v).collect()
+    } else {
+        vec![None; run_accessions.len()]
+    };
+
+    tokio::fs::create_dir_all(&args.output_dir).await?;
+
+    // Preflight the ENA set. These runs are downloaded below and then
+    // filtered out of `ncbi_accessions`, so without this they would
+    // reach the disk check that runs later — a full-ENA fetch would
+    // get no preflight at all. The NCBI check further down re-stats
+    // the filesystem, by which point these files are on disk, so the
+    // two checks compose rather than double-count.
+    let ena_bytes: u64 = ena_results.iter().flatten().map(|e| e.total_size).sum();
+    if ena_bytes > 0 && !args.no_disk_check {
+        check_disk_space(ena_bytes, &args.output_dir)?;
+    }
+
+    // Handle ENA hits first (pure HTTP, no SDL involvement).
+    for (i, acc) in run_accessions.iter().enumerate() {
+        let Some(ena) = &ena_results[i] else {
+            continue;
+        };
+        let dl_config = sracha_core::download::DownloadConfig {
+            // ENA serves from a single Apache host; cap concurrency and
+            // skip the S3-tuned auto-scale floor to avoid connection
+            // limits. --connections may still lower it further.
+            connections: cli::connections_or_default(args.connections)
+                .min(sracha_core::ena::ENA_MAX_CONNECTIONS),
+            auto_scale_connections: false,
+            force: args.force,
+            validate: !args.no_validate,
+            progress: !args.no_progress,
+            resume: !args.no_resume,
+            client: Some(http_client.clone()),
+            ..Default::default()
+        };
+        for file in &ena.fastq_files {
+            // ENA always serves numeric-suffixed gzip FASTQ.
+            let name = sracha_core::fastq::output_filename(
+                acc,
+                file.slot,
+                false,
+                &sracha_core::fastq::CompressionMode::Gzip { level: 6 },
+                sracha_core::fastq::PairedSuffix::Numeric,
+            );
+            let out = args.output_dir.join(&name);
+            tracing::info!(
+                "{acc}: downloading ENA FASTQ {} ({}) to {}",
+                file.url,
+                format_size(file.size),
+                out.display(),
+            );
+            // ENA outages outlast the per-chunk retry budget, so
+            // re-enter the transfer (resuming from the sidecar)
+            // rather than losing a near-complete download.
+            let transferred = match sracha_core::download::download_file_staged(
+                std::slice::from_ref(&file.url),
+                file.size,
+                Some(&file.md5),
+                &out,
+                &dl_config,
+                &sracha_core::download::TransferRetryPolicy::default(),
+            )
+            .await
+            {
+                Ok(r) => r.bytes_transferred,
+                Err(e) => {
+                    // The `.partial` file and sidecar are preserved;
+                    // re-running resumes rather than starting over.
+                    eprintln!(
+                        "{}: ENA transfer failed after all resume attempts ({e}); \
+                     partial download and resume state kept at {} — re-run with \
+                     --prefer-ena to pick up where it left off",
+                        style::header(acc),
+                        style::path(sracha_core::download::partial_path(&out).display()),
+                    );
+                    return Err(e.into());
+                }
+            };
+            report_transfer(acc, transferred, file.size, "ena");
+            status!("  wrote {}", style::path(out.display()));
+        }
+    }
+
+    // Resolve the remaining accessions (non-ENA) via SDL as before.
+    let ncbi_accessions: Vec<String> = run_accessions
+        .iter()
+        .zip(ena_results.iter())
+        .filter(|(_, ena)| ena.is_none())
+        .map(|(acc, _)| acc.clone())
+        .collect();
+
+    if ncbi_accessions.is_empty() {
+        return Ok(());
+    }
+
+    let sp = progress::Spinner::start(format!(
+        "Resolving {} accession(s)",
+        style::count(ncbi_accessions.len()),
+    ));
+    let (resolved_all, unresolved) = resolve_accessions_lenient(
+        &ncbi_accessions,
+        &client,
+        args.prefer_sdl,
+        false,
+        args.format.into(),
+        sracha_core::s3::DEFAULT_PROBE_CONCURRENCY,
+    )
+    .await?;
+    if let Some((_, message)) = unresolved.into_iter().next() {
+        anyhow::bail!("{message}");
+    }
+    let md5_lookup = pending_md5(&resolved_all, &client, args.format.into());
+    sp.finish(format!(
+        "Resolved {} accession(s)",
+        style::count(resolved_all.len()),
+    ));
+    // Only NCBI-served runs reach here; the ENA set was checked and
+    // downloaded above, so `available_space` already reflects it.
+    // `fetch` keeps the archive and decodes nothing, so the archive
+    // size is the whole requirement.
+    let sizes = expected_bytes_each(&resolved_all, &[], SraDisposition::KeepArchive);
+    check_download_confirmation(&resolved_all, &sizes, args.yes, has_projects)?;
+    if !args.no_disk_check {
+        check_disk_space(
+            peak_disk_bytes(&sizes, SraDisposition::KeepArchive),
+            &args.output_dir,
+        )?;
+    }
+
+    let dl_config = sracha_core::download::DownloadConfig {
+        connections: cli::connections_or_default(args.connections),
+        auto_scale_connections: cli::auto_scale_connections(args.connections),
+        force: args.force,
+        validate: !args.no_validate,
+        progress: !args.no_progress,
+        resume: !args.no_resume,
+        client: Some(http_client.clone()),
+        ..Default::default()
+    };
+    for resolved in &resolved_all {
+        let acc = &resolved.accession;
+        let output_path = args.output_dir.join(format!("{acc}.sra"));
+        let outcome = sracha_core::pipeline::fetch_sra_object_with(
+            resolved,
+            &output_path,
+            &dl_config,
+            md5_lookup.as_ref().map(|l| l.for_accession(acc)).as_ref(),
+        )
+        .await?;
+        report_transfer(
+            acc,
+            outcome.archive.bytes_transferred,
+            outcome.archive.size,
+            &outcome.archive.service,
+        );
+        status!("  wrote {}", style::path(outcome.archive.path.display()));
+        // Split-archive cSRA keeps REFERENCE / alignment columns in a
+        // `.sra.vdbcache` that `sracha fastq` finds next to the .sra.
+        if let Some(vdb) = &outcome.vdbcache {
+            report_transfer(
+                &format!("{acc} vdbcache"),
+                vdb.bytes_transferred,
+                vdb.size,
+                &vdb.service,
+            );
+            status!("  wrote {}", style::path(vdb.path.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Turn the first Ctrl-C into a flag for the pipeline to poll, so it can

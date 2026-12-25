@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use sracha_core::download::DownloadConfig;
 use sracha_core::fastq::CompressionMode;
-use sracha_core::pipeline::{PipelineConfig, download_sra, download_sra_object, vdbcache_path_for};
+use sracha_core::pipeline::{
+    PipelineConfig, download_sra, download_sra_object, fetch_sra_object_with, vdbcache_path_for,
+};
 use sracha_core::sdl::{ResolvedAccession, ResolvedFile, ResolvedMirror};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -220,6 +222,41 @@ async fn vdbcache_is_downloaded_beside_the_archive() {
     assert_eq!(cache.path, vdbcache_path_for(&dest));
     assert_eq!(std::fs::read(&cache.path).unwrap(), vdb);
     assert_eq!(std::fs::read(&dest).unwrap(), sra);
+}
+
+#[tokio::test]
+async fn fetch_stages_the_archive_and_the_vdbcache() {
+    let server = MockServer::start().await;
+    let sra = kar_payload(4096, 8);
+    let vdb = kar_payload(2048, 9);
+    serve(&server, "/sra", &sra).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("SRR0000001.sra");
+    let cache = vdbcache_path_for(&dest);
+    // An unfinished vdbcache under its final name, as an earlier release left.
+    std::fs::write(&cache, &vdb[..100]).unwrap();
+    let r = resolved(
+        file(format!("{}/sra", server.uri()), &sra, true),
+        Some(file(format!("{}/vdb", server.uri()), &vdb, true)),
+    );
+
+    // The vdbcache mirror is not serving yet.
+    fetch_sra_object_with(&r, &dest, &dl_config(), None)
+        .await
+        .expect_err("vdbcache is missing");
+    assert_eq!(std::fs::read(&dest).unwrap(), sra);
+    assert!(!cache.exists(), "incomplete vdbcache under its final name");
+
+    serve(&server, "/vdb", &vdb).await;
+    let out = fetch_sra_object_with(&r, &dest, &dl_config(), None)
+        .await
+        .unwrap();
+    assert_eq!(out.archive.bytes_transferred, 0);
+    assert_eq!(std::fs::read(&cache).unwrap(), vdb);
+    for path in [&dest, &cache] {
+        assert!(!sracha_core::download::partial_path(path).exists());
+    }
 }
 
 fn pipeline_config(output_dir: &Path) -> PipelineConfig {

@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::download::{
-    DownloadConfig, DownloadResult, ExpectedMd5, Md5Lookup, download_file_expecting,
+    DownloadConfig, DownloadResult, ExpectedMd5, Md5Lookup, TransferRetryPolicy,
+    download_file_expecting, download_file_staged_expecting,
 };
 use crate::error::{Error, Result};
 use crate::sdl::{ResolvedAccession, ResolvedFile};
@@ -48,6 +49,7 @@ async fn download_one(
     what: &str,
     dest: &Path,
     cfg: &DownloadConfig,
+    staged: bool,
 ) -> Result<ObjectTransfer> {
     let mirror = file.preferred_mirror().ok_or_else(|| Error::Download {
         accession: accession.to_string(),
@@ -63,22 +65,22 @@ async fn download_one(
         expected_prefix: Some(KAR_MAGIC.to_vec()),
         ..cfg.clone()
     };
+    let urls = std::slice::from_ref(&mirror.url);
+    let expected = match (file.md5.as_deref(), md5_lookup) {
+        (None, Some(lookup)) => ExpectedMd5::Pending(lookup),
+        (md5, _) => ExpectedMd5::Known(md5),
+    };
     let DownloadResult {
         path,
         size,
         md5,
         bytes_transferred,
-    } = download_file_expecting(
-        std::slice::from_ref(&mirror.url),
-        file.size,
-        match (file.md5.as_deref(), md5_lookup) {
-            (None, Some(lookup)) => ExpectedMd5::Pending(lookup),
-            (md5, _) => ExpectedMd5::Known(md5),
-        },
-        dest,
-        &cfg,
-    )
-    .await?;
+    } = if staged {
+        let once = TransferRetryPolicy::none();
+        download_file_staged_expecting(urls, file.size, expected, dest, &cfg, &once).await?
+    } else {
+        download_file_expecting(urls, file.size, expected, dest, &cfg).await?
+    };
     Ok(ObjectTransfer {
         path,
         size,
@@ -109,6 +111,28 @@ pub async fn download_sra_object_with(
     cfg: &DownloadConfig,
     md5_lookup: Option<&Md5Lookup>,
 ) -> Result<DownloadOutcome> {
+    download_objects(resolved, archive_path, cfg, md5_lookup, false).await
+}
+
+/// [`download_sra_object_with`] for an archive the user keeps (`sracha
+/// fetch`): each file appears under its name only once complete, as described
+/// on [`download_file_staged`](crate::download::download_file_staged).
+pub async fn fetch_sra_object_with(
+    resolved: &ResolvedAccession,
+    archive_path: &Path,
+    cfg: &DownloadConfig,
+    md5_lookup: Option<&Md5Lookup>,
+) -> Result<DownloadOutcome> {
+    download_objects(resolved, archive_path, cfg, md5_lookup, true).await
+}
+
+async fn download_objects(
+    resolved: &ResolvedAccession,
+    archive_path: &Path,
+    cfg: &DownloadConfig,
+    md5_lookup: Option<&Md5Lookup>,
+    staged: bool,
+) -> Result<DownloadOutcome> {
     let acc = &resolved.accession;
     // The vdbcache is independent of the archive and small (tens of MiB),
     // so fetch both at once instead of tacking it on after the archive.
@@ -121,6 +145,7 @@ pub async fn download_sra_object_with(
         "archive",
         archive_path,
         cfg,
+        staged,
     );
     let vdbcache_fut = async {
         match &resolved.vdbcache_file {
@@ -137,6 +162,7 @@ pub async fn download_sra_object_with(
                     "vdbcache",
                     &vdbcache_path_for(archive_path),
                     &side_cfg,
+                    staged,
                 )
                 .await
                 .map(Some)

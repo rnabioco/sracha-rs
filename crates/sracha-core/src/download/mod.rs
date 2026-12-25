@@ -158,6 +158,19 @@ pub async fn download_file_with_retries(
     config: &DownloadConfig,
     policy: &TransferRetryPolicy,
 ) -> Result<DownloadResult> {
+    let md5 = ExpectedMd5::Known(expected_md5);
+    retry_download(urls, expected_size, md5, output_path, config, policy).await
+}
+
+/// The loop behind [`download_file_with_retries`].
+async fn retry_download(
+    urls: &[String],
+    expected_size: u64,
+    md5: ExpectedMd5<'_>,
+    output_path: &Path,
+    config: &DownloadConfig,
+    policy: &TransferRetryPolicy,
+) -> Result<DownloadResult> {
     let attempts = if config.resume {
         policy.attempts.max(1)
     } else {
@@ -210,7 +223,7 @@ pub async fn download_file_with_retries(
             resume_config.as_ref().unwrap_or(config)
         };
 
-        match download_file(urls, expected_size, expected_md5, output_path, cfg).await {
+        match download_file_expecting(urls, expected_size, md5, output_path, cfg).await {
             Ok(result) => return Ok(result),
             Err(e) if is_resumable_transfer_error(&e) => last_error = Some(e),
             // Not worth another attempt — surface it now.
@@ -723,6 +736,265 @@ async fn prefix_matches(path: &Path, prefix: &[u8]) -> Result<bool> {
     }
 }
 
+/// The result for a file at `path` that is already complete, or `None` when
+/// it is missing, partial or does not match.
+///
+/// A progress sidecar marks the file as partial whatever its size: the
+/// parallel downloader preallocates the full length before writing.
+async fn verify_existing(
+    path: &Path,
+    expected_size: u64,
+    md5: ExpectedMd5<'_>,
+    config: &DownloadConfig,
+) -> Result<Option<DownloadResult>> {
+    if expected_size == 0 || progress_path(path).exists() {
+        return Ok(None);
+    }
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if meta.len() == expected_size => {}
+        _ => return Ok(None),
+    }
+    let computed = if let Some(expected) = md5.get().await? {
+        let computed = compute_md5(path).await?;
+        if computed != expected {
+            tracing::warn!("file exists at expected size but MD5 mismatch — re-downloading");
+            return Ok(None);
+        }
+        Some(computed)
+    } else if let Some(prefix) = config.expected_prefix.as_deref() {
+        // No MD5 to cross-check — fall back to a cheap prefix probe. Catches
+        // the common case of a truncated/garbage `.sracha-tmp-*.sra` left
+        // behind by a crashed prior run.
+        if !prefix_matches(path, prefix).await? {
+            tracing::warn!(
+                "file exists at expected size but header prefix mismatch — re-downloading: {}",
+                path.display(),
+            );
+            return Ok(None);
+        }
+        None
+    } else {
+        None
+    };
+    tracing::info!("file already complete, skipping: {}", path.display());
+    Ok(Some(DownloadResult {
+        path: path.to_path_buf(),
+        size: expected_size,
+        md5: computed,
+        bytes_transferred: 0,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Staged downloads: `<name>.partial`, renamed once complete and verified
+// ---------------------------------------------------------------------------
+
+const PARTIAL_SUFFIX: &str = ".partial";
+
+/// Where [`download_file_staged`] keeps the unfinished bytes of `output_path`.
+pub fn partial_path(output_path: &Path) -> PathBuf {
+    let mut name = output_path.as_os_str().to_owned();
+    name.push(PARTIAL_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// [`download_file_with_retries`] for a user-facing output: `output_path`
+/// only ever appears complete.
+///
+/// Bytes go to [`partial_path`], which is renamed onto `output_path` after the
+/// size and MD5 checks. The partial file and its progress sidecar stay behind
+/// on interruption or failure, and the next run resumes them. An incomplete
+/// file found under `output_path` itself (sracha 0.13 and earlier wrote
+/// there directly) is moved to the partial name first. With `force`, a
+/// complete `output_path` survives until its replacement is ready.
+///
+/// On Unix, an advisory lock on the partial file makes a second process wait
+/// for the first instead of writing the same file.
+pub async fn download_file_staged(
+    urls: &[String],
+    expected_size: u64,
+    expected_md5: Option<&str>,
+    output_path: &Path,
+    config: &DownloadConfig,
+    policy: &TransferRetryPolicy,
+) -> Result<DownloadResult> {
+    let md5 = ExpectedMd5::Known(expected_md5);
+    download_file_staged_expecting(urls, expected_size, md5, output_path, config, policy).await
+}
+
+/// [`download_file_staged`] for a digest that may still be pending.
+pub(crate) async fn download_file_staged_expecting(
+    urls: &[String],
+    expected_size: u64,
+    md5: ExpectedMd5<'_>,
+    output_path: &Path,
+    config: &DownloadConfig,
+    policy: &TransferRetryPolicy,
+) -> Result<DownloadResult> {
+    if !config.force {
+        if !config.resume && output_path.exists() {
+            return Err(already_exists(output_path));
+        }
+        if let Some(done) = verify_existing(output_path, expected_size, md5, config).await? {
+            return Ok(done);
+        }
+    }
+    if let Some(parent) = output_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let partial = partial_path(output_path);
+    adopt_unfinished(output_path, &partial, config.force)?;
+
+    let lock = lock_partial(&partial).await?;
+    // Another process may have finished the file while we waited for it.
+    if !config.force
+        && let Some(done) = verify_existing(output_path, expected_size, md5, config).await?
+    {
+        remove_if_empty(&partial);
+        return Ok(done);
+    }
+    if config.force || !config.resume {
+        std::fs::File::create(&partial)?;
+    }
+    if std::fs::metadata(&partial).map_or(true, |m| m.len() == 0) {
+        delete_progress(&progress_path(&partial));
+    }
+
+    let mut inner = config.clone();
+    // Without resume, `download_file` refuses an existing file, and the
+    // partial (just emptied) exists.
+    inner.force |= !config.resume;
+    let result = retry_download(urls, expected_size, md5, &partial, &inner, policy).await;
+    let result = result.and_then(|done| {
+        std::fs::rename(&partial, output_path)?;
+        Ok(done)
+    });
+
+    match result {
+        Ok(mut done) => {
+            delete_progress(&progress_path(&partial));
+            delete_progress(&progress_path(output_path));
+            done.path = output_path.to_path_buf();
+            Ok(done)
+        }
+        Err(e) => {
+            // Where locking is unavailable, another process can rename the
+            // partial file away while this one is still working on it.
+            if lock.is_none()
+                && !partial.exists()
+                && let Some(done) = verify_existing(output_path, expected_size, md5, config).await?
+            {
+                return Ok(done);
+            }
+            remove_if_empty(&partial);
+            Err(e)
+        }
+    }
+}
+
+fn already_exists(path: &Path) -> Error {
+    Error::Download {
+        accession: String::new(),
+        message: format!(
+            "output file already exists: {} (use --force to overwrite)",
+            path.display()
+        ),
+    }
+}
+
+/// Move an incomplete file found under the final name, with its sidecar, to
+/// the partial name so that it can be resumed. The caller has established that
+/// `output` is not complete (or that `force` is set).
+fn adopt_unfinished(output: &Path, partial: &Path, force: bool) -> Result<()> {
+    if !output.is_file() {
+        return Ok(());
+    }
+    let old_sidecar = progress_path(output);
+    if force {
+        // Only a sidecar proves the file incomplete; anything else stays
+        // until the replacement is ready.
+        if old_sidecar.exists() {
+            std::fs::remove_file(output)?;
+            delete_progress(&old_sidecar);
+        }
+        return Ok(());
+    }
+    // Sidecar first, by copy: a kill between these steps must not leave a
+    // full-size partial file under either name without one.
+    if old_sidecar.exists() {
+        std::fs::copy(&old_sidecar, progress_path(partial))?;
+    } else {
+        delete_progress(&progress_path(partial));
+    }
+    match std::fs::rename(output, partial) {
+        Ok(()) => tracing::info!(
+            "moved unfinished {} to {} to resume it",
+            output.display(),
+            partial.display(),
+        ),
+        // Another process got there first.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    delete_progress(&old_sidecar);
+    Ok(())
+}
+
+/// Remove a partial file that holds nothing worth resuming.
+fn remove_if_empty(partial: &Path) {
+    if std::fs::metadata(partial).is_ok_and(|m| m.len() == 0) {
+        delete_progress(&progress_path(partial));
+        let _ = std::fs::remove_file(partial);
+    }
+}
+
+/// Take an exclusive advisory lock on the partial file, creating it if needed
+/// and waiting for any other process that holds it. The OS drops the lock if
+/// its holder dies. `None` when the filesystem cannot lock.
+#[cfg(unix)]
+async fn lock_partial(partial: &Path) -> Result<Option<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut announced = false;
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(partial)?;
+        match file.try_lock() {
+            Ok(()) => {
+                // The previous holder may have renamed or removed the file
+                // between our open and our lock.
+                let inode = file.metadata()?.ino();
+                if std::fs::metadata(partial).is_ok_and(|m| m.ino() == inode) {
+                    return Ok(Some(file));
+                }
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !announced {
+                    crate::status!(
+                        "waiting for another process to finish {}",
+                        partial.display(),
+                    );
+                    announced = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                tracing::debug!("cannot lock {}: {e}", partial.display());
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// Windows locks are mandatory and would block the writers, so there is none.
+#[cfg(not(unix))]
+async fn lock_partial(_partial: &Path) -> Result<Option<std::fs::File>> {
+    Ok(None)
+}
+
 // ---------------------------------------------------------------------------
 // Download resume: progress sidecar
 // ---------------------------------------------------------------------------
@@ -785,6 +1057,7 @@ fn make_progress_bar(total_size: u64, output: &Path) -> indicatif::ProgressBar {
     let acc = name
         .strip_prefix(".sracha-tmp-")
         .unwrap_or(&name)
+        .trim_end_matches(PARTIAL_SUFFIX)
         .trim_end_matches(".sra");
     crate::pipeline::make_styled_pb(
         total_size,
@@ -848,70 +1121,12 @@ pub(crate) async fn download_file_expecting(
     // ------------------------------------------------------------------
     if output_path.exists() && !config.force {
         if config.resume {
-            let existing_meta = tokio::fs::metadata(output_path).await?;
-            let existing_size = existing_meta.len();
-
-            // File at expected size — verify MD5 if available, then skip.
-            if expected_size > 0 && existing_size == expected_size {
-                if let Some(expected) = md5.get().await? {
-                    let computed = compute_md5(output_path).await?;
-                    if computed == expected {
-                        tracing::info!(
-                            "file already exists with correct MD5, skipping: {}",
-                            output_path.display(),
-                        );
-                        return Ok(DownloadResult {
-                            path: output_path.to_path_buf(),
-                            size: existing_size,
-                            md5: Some(computed),
-                            bytes_transferred: 0,
-                        });
-                    }
-                    tracing::warn!(
-                        "file exists at expected size but MD5 mismatch — re-downloading",
-                    );
-                } else if let Some(prefix) = config.expected_prefix.as_deref() {
-                    // No MD5 to cross-check — fall back to a cheap prefix probe.
-                    // Catches the common case of a truncated/garbage
-                    // `.sracha-tmp-*.sra` left behind by a crashed prior run.
-                    if prefix_matches(output_path, prefix).await? {
-                        tracing::info!(
-                            "file already exists at expected size with matching header, skipping: {}",
-                            output_path.display(),
-                        );
-                        return Ok(DownloadResult {
-                            path: output_path.to_path_buf(),
-                            size: existing_size,
-                            md5: None,
-                            bytes_transferred: 0,
-                        });
-                    }
-                    tracing::warn!(
-                        "file exists at expected size but header prefix mismatch — re-downloading: {}",
-                        output_path.display(),
-                    );
-                } else {
-                    tracing::info!(
-                        "file already exists at expected size, skipping: {}",
-                        output_path.display(),
-                    );
-                    return Ok(DownloadResult {
-                        path: output_path.to_path_buf(),
-                        size: existing_size,
-                        md5: None,
-                        bytes_transferred: 0,
-                    });
-                }
+            if let Some(done) = verify_existing(output_path, expected_size, md5, config).await? {
+                return Ok(done);
             }
             // Else: partial file or wrong size — fall through to resume logic below.
         } else {
-            return Err(Error::Download {
-                accession: String::new(),
-                message: format!(
-                    "output file already exists: {} (use --force to overwrite)",
-                    output_path.display()
-                ),
-            });
+            return Err(already_exists(output_path));
         }
     }
 
@@ -1100,6 +1315,11 @@ pub(crate) async fn download_file_expecting(
             } else {
                 None
             };
+
+            // The sidecar goes down before the file reaches its full size, so
+            // that a full-size file with no sidecar is never a partial one,
+            // even if the process is killed before the first periodic save.
+            save_progress(&prog_path, &progress).await?;
 
             // Ensure the output file exists at exactly `file_size`. Fresh
             // downloads get a sparse zero-filled file; resumes verify the
