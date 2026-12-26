@@ -612,7 +612,7 @@ async fn download_single_stream(
 /// 64 KiB-buffer loop required. The downloaded bytes are still in the OS
 /// page cache immediately after writing, so the mmap pass is effectively
 /// a single CPU-bound MD5 over in-memory data.
-async fn compute_md5(path: &Path) -> Result<String> {
+pub(crate) async fn compute_md5(path: &Path) -> Result<String> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<String> {
         let file = std::fs::File::open(&path).map_err(Error::Io)?;

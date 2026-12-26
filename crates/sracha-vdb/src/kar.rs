@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
+use md5::{Digest, Md5};
 
 use crate::error::{Error, Result};
 
@@ -430,6 +431,80 @@ impl<R: Read + Seek> KarArchive<R> {
                 "cannot read softlink as file: {path}"
             ))),
         }
+    }
+
+    /// Check every file in the archive against its embedded MD5 manifest.
+    ///
+    /// Each VDB object directory carries an `md5` file listing the digests of
+    /// the files below it, and each table index an `<index>.md5` beside it. The manifests cover indexes and metadata as well as
+    /// column data, unlike the per-blob checksums, which are optional.
+    ///
+    /// Fails on a mismatch, on a manifest entry with no file, and on any file
+    /// no manifest covers, so `Ok` means all contents were checked.
+    pub fn verify_md5_manifests(&mut self) -> Result<()> {
+        let files: Vec<String> = self.list_files().into_iter().map(String::from).collect();
+        let (manifests, contents): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|p| p == "md5" || p.ends_with("/md5") || p.ends_with(".md5"));
+
+        let mut expected: BTreeMap<String, String> = BTreeMap::new();
+        for manifest in &manifests {
+            let dir = manifest.rfind('/').map_or("", |i| &manifest[..=i]);
+            let text = self.read_file(manifest)?;
+            for line in String::from_utf8_lossy(&text).lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                // md5sum format: digest, space, then `*` (binary) or a space.
+                let (digest, name) = line
+                    .split_once(' ')
+                    .map(|(d, n)| (d, n.strip_prefix(['*', ' ']).unwrap_or(n)))
+                    .ok_or_else(|| {
+                        Error::InvalidKar(format!("{manifest}: malformed line {line:?}"))
+                    })?;
+                expected.insert(format!("{dir}{name}"), digest.to_ascii_lowercase());
+            }
+        }
+
+        for path in &contents {
+            let stored = expected
+                .remove(path)
+                .ok_or_else(|| Error::InvalidKar(format!("{path}: no md5 manifest entry")))?;
+            let computed = self.file_md5(path)?;
+            if stored != computed {
+                return Err(Error::BlobIntegrity {
+                    kind: "MD5",
+                    stored,
+                    computed,
+                });
+            }
+        }
+        if let Some(path) = expected.keys().next() {
+            return Err(Error::InvalidKar(format!(
+                "{path}: listed in an md5 manifest but missing"
+            )));
+        }
+        Ok(())
+    }
+
+    /// MD5 hex digest of one file, read in bounded pieces.
+    fn file_md5(&mut self, path: &str) -> Result<String> {
+        const PIECE: u64 = 1024 * 1024;
+        let size = self
+            .file_size(path)
+            .ok_or_else(|| Error::InvalidKar(format!("file not found in archive: {path}")))?;
+        let mut hasher = Md5::new();
+        let mut offset = 0;
+        while offset < size {
+            let piece = self.read_file_range(path, offset, PIECE)?;
+            hasher.update(&piece);
+            offset += piece.len() as u64;
+        }
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
     }
 
     /// Return the absolute byte offset and size of a file in the archive,
@@ -1019,5 +1094,41 @@ mod tests {
         assert!(!header.byte_order_native);
         assert_eq!(header.version, 1);
         assert_eq!(header.file_offset, 28);
+    }
+
+    /// `JTFH01.4` is a real NCBI object. Its columns have no per-blob
+    /// checksums, so only the manifests can catch the damage below.
+    #[test]
+    fn md5_manifests_verify_and_catch_damage() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/JTFH01.4");
+        let good = std::fs::read(path).unwrap();
+        let open = |bytes: Vec<u8>| KarArchive::open(Cursor::new(bytes)).unwrap();
+        open(good.clone()).verify_md5_manifests().unwrap();
+
+        for name in [
+            "tbl/SEQUENCE/col/READ/data",
+            "tbl/SEQUENCE/col/READ/idx0",
+            "tbl/SEQUENCE/idx/contig_name",
+            "md/cur",
+        ] {
+            let (offset, size) = open(good.clone()).file_location(name).unwrap();
+            let mut bad = good.clone();
+            bad[(offset + size / 2) as usize] ^= 1;
+            assert!(
+                matches!(
+                    open(bad).verify_md5_manifests(),
+                    Err(Error::BlobIntegrity { kind: "MD5", .. })
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn md5_manifests_reject_uncovered_file() {
+        let node = build_file_node("data", 0, 4);
+        let kar = build_kar_archive(&[&node], b"ACGT");
+        let mut archive = KarArchive::open(Cursor::new(kar)).unwrap();
+        assert!(archive.verify_md5_manifests().is_err());
     }
 }
