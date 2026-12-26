@@ -149,6 +149,11 @@ sracha get ERR10213669 --refseq-cache /scratch/refs # or pick the location
 The cache defaults to `$SRACHA_REFSEQ_DIR`, else `~/.cache/sracha/refseq`.
 Put it on shared storage to amortise it across a group or a cluster.
 
+NCBI lists the wrong MD5 for some reference objects. When a downloaded
+reference doesn't match its listed MD5, sracha uses it only if the size is
+right and the checksums stored inside the file all pass, and prints a warning.
+Otherwise the run stops with a checksum error.
+
 ## SRA-lite
 
 SRA-lite files are smaller (4-10x) because they use simplified quality

@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use crate::download::{DownloadConfig, TransferRetryPolicy, download_file_with_retries};
+use crate::download::{
+    DownloadConfig, TransferRetryPolicy, compute_md5, download_file_with_retries,
+};
 use crate::error::{Error, Result};
 use crate::pipeline::PipelineConfig;
 use crate::sdl::{FormatPreference, ResolvedFile, SdlClient, resolved_file_from_sdl};
@@ -297,7 +299,9 @@ async fn fetch_all(
             connections: config.connections,
             chunk_size: 0,
             force: false,
-            validate: file.md5.is_some(),
+            // A mismatch here deletes the file; `check_listed_md5` below
+            // decides after a closer look.
+            validate: false,
             // Per-object bars would interleave unreadably; the one-line
             // summary above already tells the user what is happening.
             progress: false,
@@ -318,7 +322,7 @@ async fn fetch_all(
             let final_path = cache.join(&acc);
             let lock = lock_object(&cache, &acc).await;
             if is_cached(&final_path, file.size) {
-                return Ok::<(), Error>(());
+                return Ok::<Option<String>, Error>(None);
             }
             // Download to a sibling `.partial` and rename on success, so a
             // reader never sees a truncated object and an interrupted run
@@ -341,19 +345,69 @@ async fn fetch_all(
             )
             .await
             .map_err(|e| Error::Pipeline(format!("external reference {acc}: {e}")))?;
-            std::fs::rename(&partial, &final_path).map_err(Error::Io)?;
             let sidecar = crate::download::progress_path(&partial);
+            let md5_ok = match check_listed_md5(&partial, &file).await {
+                Ok(ok) => ok,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&partial);
+                    let _ = std::fs::remove_file(&sidecar);
+                    return Err(Error::Pipeline(format!("external reference {acc}: {e}")));
+                }
+            };
+            std::fs::rename(&partial, &final_path).map_err(Error::Io)?;
             let _ = std::fs::remove_file(&sidecar);
             drop(lock);
-            Ok(())
+            Ok((!md5_ok).then_some(acc))
         }));
     }
 
+    let mut mislisted = Vec::new();
     for task in tasks {
-        task.await
-            .map_err(|e| Error::Pipeline(format!("refseq download panicked: {e}")))??;
+        mislisted.extend(
+            task.await
+                .map_err(|e| Error::Pipeline(format!("refseq download panicked: {e}")))??,
+        );
+    }
+    if !mislisted.is_empty() {
+        crate::status!(
+            "  warning: NCBI lists the wrong MD5 for {} external reference object(s) ({}); \
+             using them because their size and internal checksums are correct",
+            mislisted.len(),
+            mislisted.join(", "),
+        );
     }
     Ok(())
+}
+
+/// Compare a downloaded reference with the MD5 SDL lists for it.
+///
+/// SDL's MD5 is stale for some refseq objects (e.g. `CM001941.2`). So on a
+/// mismatch, accept the file if it has the listed size and passes the MD5
+/// manifests stored inside it, and return `false` so the caller can warn.
+/// Anything else is the original [`Error::ChecksumMismatch`].
+async fn check_listed_md5(path: &Path, file: &ResolvedFile) -> Result<bool> {
+    let Some(expected) = file.md5.clone() else {
+        return Ok(true);
+    };
+    let actual = compute_md5(path).await?;
+    if actual == expected {
+        return Ok(true);
+    }
+    let size_ok = file.size > 0 && std::fs::metadata(path)?.len() == file.size;
+    let path = path.to_path_buf();
+    let intact = tokio::task::spawn_blocking(move || -> Result<()> {
+        let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+        Ok(KarArchive::open(reader)?.verify_md5_manifests()?)
+    })
+    .await
+    .map_err(|e| Error::Pipeline(format!("reference check panicked: {e}")))?;
+    match intact {
+        Ok(()) if size_ok => Ok(false),
+        other => {
+            tracing::debug!("listed MD5 differs; size ok: {size_ok}, internal check: {other:?}");
+            Err(Error::ChecksumMismatch { expected, actual })
+        }
+    }
 }
 
 /// Take an exclusive advisory lock on `<cache>/<acc>.lock`, waiting for any
@@ -438,6 +492,54 @@ mod tests {
         std::fs::write(dir.join("JTFH01000002.wgs"), "../../etc/passwd").unwrap();
         assert!(cached_path_for(&dir, "JTFH01000002").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serve `body` with a listed MD5 that is wrong, and fetch it.
+    async fn fetch_with_wrong_md5(body: Vec<u8>, cache: &Path) -> Result<()> {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let server = MockServer::start().await;
+        let file = ResolvedFile {
+            mirrors: vec![crate::sdl::ResolvedMirror {
+                url: format!("{}/JTFH01.4", server.uri()),
+                service: "ncbi".into(),
+            }],
+            size: body.len() as u64,
+            md5: Some("0".repeat(32)),
+            is_lite: false,
+        };
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&server)
+            .await;
+        let files = [("JTFH01.4".to_string(), file)];
+        fetch_all(&files, cache, &PipelineConfig::default()).await
+    }
+
+    fn wgs_fixture() -> Vec<u8> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(dir.join("../sracha-vdb/tests/fixtures/JTFH01.4")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wrong_listed_md5_is_accepted_when_file_is_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = wgs_fixture();
+        fetch_with_wrong_md5(body.clone(), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dir.path().join("JTFH01.4")).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn damaged_reference_is_still_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = wgs_fixture();
+        let last = body.len() - 1000;
+        body[last] ^= 1;
+        let err = fetch_with_wrong_md5(body, dir.path()).await.unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert!(!dir.path().join("JTFH01.4").exists());
+        assert!(!dir.path().join("JTFH01.4.partial").exists());
     }
 
     #[test]
